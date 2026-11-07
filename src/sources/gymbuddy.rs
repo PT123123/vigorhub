@@ -4,10 +4,12 @@
 //! 兼容老包名（com.gymbuddy / com.example.fitness）的同类结构。
 
 use anyhow::{anyhow, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::model::{GymNote, GymRecord};
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GymbuddyData {
     pub records: Vec<GymRecord>,
     pub notes: Vec<GymNote>,

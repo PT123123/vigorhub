@@ -9,11 +9,13 @@
 use std::collections::HashMap;
 
 use anyhow::{anyhow, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::datastore;
 use crate::model::{HrSample, Measure, SleepNight};
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ShouhuanData {
     pub sleeps: Vec<SleepNight>,
     pub hr_samples: Vec<HrSample>,
