@@ -45,6 +45,81 @@ pub struct SleepNight {
     pub awake_minutes: i64,
 }
 
+impl SleepNight {
+    /// 睡眠总时长（小时）。界面一律用小时，不再直接展示分钟数。
+    pub fn hours(&self) -> f32 {
+        self.total_minutes as f32 / 60.0
+    }
+
+    /// `7.8 小时` / `8 小时`（整数小时不带多余小数点）。
+    pub fn hours_label(&self) -> String {
+        let h = self.hours();
+        if (h - h.round()).abs() < 0.05 {
+            format!("{:.0} 小时", h)
+        } else {
+            format!("{h:.1} 小时")
+        }
+    }
+
+    /// 分钟偏移 → `HH:MM`。手机端存的是「当天第几分钟」（时刻），不是时长；
+    /// 可能超过 1440 或为负（跨天写法），用 rem_euclid 归一到一天内。
+    pub fn clock(minutes: i64) -> String {
+        let m = minutes.rem_euclid(1440);
+        format!("{:02}:{:02}", m / 60, m % 60)
+    }
+
+    pub fn bed_clock(&self) -> String {
+        Self::clock(self.bed_minutes)
+    }
+
+    pub fn wake_clock(&self) -> String {
+        Self::clock(self.wake_minutes)
+    }
+
+    /// 入睡是否落在「醒来日」的前一天：典型情况是 23:10 → 07:00，
+    /// 手机端给的 bed_minutes(1390) 大于 wake_minutes(420)。
+    fn bed_day_delta(&self) -> i64 {
+        if self.bed_minutes > self.wake_minutes {
+            -1
+        } else {
+            0
+        }
+    }
+
+    /// 旧数据可能没有记录入睡/醒来时刻，此时不要显示成假的 `00:00 → 00:00`。
+    pub fn has_clock_range(&self) -> bool {
+        (self.bed_minutes != 0 || self.wake_minutes != 0)
+            && self.bed_minutes != self.wake_minutes
+    }
+
+    pub fn bed_date(&self) -> String {
+        epoch_day_to_date(self.epoch_day + self.bed_day_delta())
+    }
+
+    pub fn wake_date(&self) -> String {
+        epoch_day_to_date(self.epoch_day)
+    }
+
+    /// `11-06 23:10 → 11-07 07:00`，日期 + 时刻一起给出，跨天一眼可见。
+    pub fn range_label(&self) -> String {
+        if !self.has_clock_range() {
+            return "起止时刻未记录".to_string();
+        }
+        format!(
+            "{} {} → {} {}",
+            self.bed_date(),
+            self.bed_clock(),
+            self.wake_date(),
+            self.wake_clock()
+        )
+    }
+
+    /// 单个睡眠阶段的小时数，用于分布视图（深睡 / 浅睡 / REM / 清醒）。
+    pub fn stage_hours(minutes: i64) -> f32 {
+        minutes as f32 / 60.0
+    }
+}
+
 /// 一条心率样本（shouhuan `heart_rate_series` 中的 `HeartRateSample`）。
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct HrSample {
@@ -92,7 +167,50 @@ impl Measure {
     }
 }
 
-/// 一次同步/连接操作的日志条目。
+/// 应用使用数据（ActivityWatch 接入）。
+///
+/// 存**聚合结果**而不是原始事件：每条 = 某天 × 某来源 × 某应用的有效使用秒数
+/// （已用 AFK 时段裁剪，即「人真正在用」的时间）。手机/桌面两个来源都归到这里，
+/// `source` 取 "desktop"（本机使用数据，aw-qtui 推送，见 `lan.rs::AwData`）
+/// 或 adb 设备序列号（手机 AW，见 `src/aw.rs`）。
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct AppUsage {
+    /// 本地时区（东八区）的 epochDay。AW 事件时间戳是 UTC，转本地日再聚合。
+    pub day: i64,
+    pub source: String,
+    pub app: String,
+    pub active_sec: i64,
+}
+
+impl AppUsage {
+    pub fn key(&self) -> (i64, &str, &str) {
+        (self.day, self.source.as_str(), self.app.as_str())
+    }
+
+    /// `3.5 小时` / `45 分钟`（不足一小时用分钟，与睡眠口径一致）。
+    pub fn duration_label(sec: i64) -> String {
+        if sec >= 3600 {
+            let h = sec as f32 / 3600.0;
+            if (h - h.round()).abs() < 0.05 {
+                format!("{h:.0} 小时")
+            } else {
+                format!("{h:.1} 小时")
+            }
+        } else {
+            format!("{} 分钟", sec / 60)
+        }
+    }
+}
+
+/// ActivityWatch 桶的拉取游标：每个桶只聚合 `id` 大于游标的新事件，
+/// 保证重复拉取幂等（不重复累计时长）。
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct AwCursor {
+    pub bucket: String,
+    pub last_id: i64,
+}
+
+/// 一条日志条目。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LogEntry {
     pub at: String,
@@ -120,6 +238,13 @@ pub struct AppModel {
     pub adb_path: String,        // 检测到的 adb 可执行文件路径
     #[serde(default)]
     pub auto_start: bool,        // 是否开机自启（写入 Windows 注册表 Run 键）
+    /// 用户是否显式设置过「开机自启」。首次运行（老 state.json 没有该键）默认为
+    /// false，程序会自动开启自启；用户一旦手动开关过就置 true，此后不再自动改。
+    #[serde(default)]
+    pub autostart_configured: bool,
+    /// 后台自动同步：手机组播上线后自动定期拉取快照，无需人工点按钮。默认开。
+    #[serde(default = "default_true")]
+    pub auto_sync: bool,
     // ---- 局域网同步（LAN，参考 LocalSend 发现 + Quire 伴随服务器）----
     #[serde(default)]
     pub lan_enabled: bool,       // 桌面 HTTP 服务是否运行中
@@ -143,6 +268,11 @@ pub struct AppModel {
     pub measures: Vec<Measure>,
     pub device_name: Option<String>,
     pub device_mac: Option<String>,
+    // ---- ActivityWatch 使用数据（桌面：aw-qtui 推送；手机 AW：src/aw.rs 聚合）----
+    #[serde(default)]
+    pub usage: Vec<AppUsage>,
+    #[serde(default)]
+    pub aw_cursors: Vec<AwCursor>,
 }
 
 impl AppModel {
@@ -151,6 +281,8 @@ impl AppModel {
             phone_ip: String::new(),
             adb_path: String::new(),
             auto_start: false,
+            autostart_configured: false,
+            auto_sync: true,
             lan_enabled: false,
             lan_port: crate::lan::DEFAULT_HTTP_PORT,
             peers: Vec::new(),
@@ -167,7 +299,99 @@ impl AppModel {
             measures: Vec::new(),
             device_name: None,
             device_mac: None,
+            usage: Vec::new(),
+            aw_cursors: Vec::new(),
         }
+    }
+
+    /// 合并一次 AW 增量聚合结果：同 (day, source, app) 直接累加秒数
+    /// （增量由桶 id 游标保证不重复），并推进游标、清理 180 天前的旧数据。
+    pub fn merge_usage(&mut self, rows: Vec<AppUsage>, cursors: Vec<AwCursor>) {
+        for r in rows {
+            if let Some(e) = self
+                .usage
+                .iter_mut()
+                .find(|e| e.key() == r.key())
+            {
+                e.active_sec += r.active_sec;
+            } else {
+                self.usage.push(r);
+            }
+        }
+        for c in cursors {
+            if let Some(e) = self
+                .aw_cursors
+                .iter_mut()
+                .find(|e| e.bucket == c.bucket)
+            {
+                e.last_id = e.last_id.max(c.last_id);
+            } else {
+                self.aw_cursors.push(c);
+            }
+        }
+        self.prune_usage();
+    }
+
+    /// 合并 aw-qtui 推送来的使用数据：推送方带的是**某天某应用的全量累计秒数**
+    /// （不是增量），所以同 (day, source, app) 直接**替换**而不是累加。
+    /// 全量 + 替换让推送天然幂等：旧直连拉取的残留、推送重试、推端游标重置
+    /// 都只会把对应天校准回正确值，不会把总量算重。游标仍走 [`Self::merge_usage`]
+    /// 的 max 语义（仅作展示/诊断，去重不依赖它）。
+    pub fn merge_usage_full(&mut self, rows: Vec<AppUsage>) {
+        for r in rows {
+            if let Some(e) = self
+                .usage
+                .iter_mut()
+                .find(|e| e.key() == r.key())
+            {
+                e.active_sec = r.active_sec;
+            } else {
+                self.usage.push(r);
+            }
+        }
+        self.prune_usage();
+    }
+
+    /// 只保留最近 180 天的使用聚合，避免 state.json 无限膨胀。
+    fn prune_usage(&mut self) {
+        let cutoff = today_epoch_day() - 180;
+        self.usage.retain(|u| u.day >= cutoff);
+    }
+
+    /// 某天的总有效使用秒数（全部来源）。
+    pub fn usage_seconds_on_day(&self, day: i64) -> i64 {
+        self.usage
+            .iter()
+            .filter(|u| u.day == day)
+            .map(|u| u.active_sec)
+            .sum()
+    }
+
+    /// 自 `since_day`（含）起按应用聚合的活跃时长，降序返回前 `top` 个。
+    pub fn usage_top_apps(&self, since_day: i64, top: usize) -> Vec<(String, i64)> {
+        let mut acc: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+        for u in &self.usage {
+            if u.day >= since_day {
+                *acc.entry(u.app.clone()).or_insert(0) += u.active_sec;
+            }
+        }
+        let mut v: Vec<(String, i64)> = acc.into_iter().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        v.truncate(top);
+        v
+    }
+
+    /// 自 `since_day`（含）起按来源（desktop / adb 序列号）聚合的活跃时长，降序。
+    pub fn usage_by_source(&self, since_day: i64) -> Vec<(String, i64)> {
+        let mut acc: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+        for u in &self.usage {
+            if u.day >= since_day {
+                *acc.entry(u.source.clone()).or_insert(0) += u.active_sec;
+            }
+        }
+        let mut v: Vec<(String, i64)> = acc.into_iter().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        v
     }
 
     pub fn log(&mut self, level: &str, msg: impl Into<String>) {
@@ -323,6 +547,97 @@ fn is_leap(y: i64) -> bool {
     (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
 }
 
+/// `#[serde(default = ...)]` 用：新字段默认 true，而不是 bool 默认的 false。
+fn default_true() -> bool {
+    true
+}
+
+/// epochDay（Java `LocalDate.toEpochDay`，1970-01-01 = 0）→ `MM-DD`。
+/// 从 UI 层提升到这里：睡眠起止日期、图表日期轴、明细列表都要用。
+pub fn epoch_day_to_date(epoch_day: i64) -> String {
+    let (_, mo, d) = epoch_day_to_ymd(epoch_day);
+    format!("{mo:02}-{d:02}")
+}
+
+/// epochDay → `yyyy-MM-dd`，与 gymbuddy 记录的 `date` 字段同口径，便于按天聚合。
+pub fn epoch_day_to_iso(epoch_day: i64) -> String {
+    let (y, mo, d) = epoch_day_to_ymd(epoch_day);
+    format!("{y:04}-{mo:02}-{d:02}")
+}
+
+/// 毫秒时间戳 → epochDay（UTC 口径，与 `epoch_to_hms` 保持一致）。
+pub fn millis_to_epoch_day(ms: i64) -> i64 {
+    ms / 86_400_000
+}
+
+/// 今天的 epochDay，用于生成连续的自然日轴（没有数据的日子也要出现在趋势图里）。
+pub fn today_epoch_day() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64 / 86_400)
+        .unwrap_or(0)
+}
+
+/// 本机时区相对 UTC 的偏移秒数。部署环境固定东八区（GMT+8），
+/// 没有引入 chrono 拿真实时区，AW 使用数据的「按天聚合」用它换算。
+pub const LOCAL_UTC_OFFSET_SECS: i64 = 8 * 3600;
+
+/// UTC 毫秒时间戳 → 本地时区的 epochDay（跨 0 点的日子归到对应那天）。
+pub fn millis_to_local_epoch_day(ms: i64) -> i64 {
+    (ms / 1000 + LOCAL_UTC_OFFSET_SECS).div_euclid(86_400)
+}
+
+/// 年月日 → epochDay（`epoch_day_to_ymd` 的逆运算），用于解析 AW 的 ISO 时间戳。
+/// 基准：1970-01-01 = 0，支持负数（1970 年以前）。
+pub fn ymd_to_epoch_day(y: i64, mo: i64, d: i64) -> i64 {
+    // Howard Hinnant 的 days_from_civil 算法
+    let y = if mo <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400; // [0, 399]
+    let mp = (mo + 9) % 12; // 3月=0 ... 2月=11
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn epoch_day_to_ymd(epoch_day: i64) -> (i64, i64, i64) {
+    let mut y = 1970i64;
+    let mut rem = epoch_day;
+    if rem < 0 {
+        loop {
+            y -= 1;
+            rem += if is_leap(y) { 366 } else { 365 };
+            if rem >= 0 {
+                break;
+            }
+        }
+    } else {
+        loop {
+            let days = if is_leap(y) { 366 } else { 365 };
+            if rem < days {
+                break;
+            }
+            rem -= days;
+            y += 1;
+        }
+    }
+    let month_days = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let md = if is_leap(y) {
+        let mut v = month_days;
+        v[1] = 29;
+        v
+    } else {
+        month_days
+    };
+    let mut mo = 1usize;
+    let mut d = rem;
+    while d >= md[mo - 1] as i64 {
+        d -= md[mo - 1] as i64;
+        mo += 1;
+    }
+    (y, mo as i64, d + 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,6 +773,201 @@ mod tests {
         // 最旧的两批应被丢弃，保留最新 200 条
         assert_eq!(m.log[0].msg, "line 50");
         assert_eq!(m.log[199].msg, "line 249");
+    }
+
+    #[test]
+    fn sleep_hours_label_uses_hours_not_minutes() {
+        let s = SleepNight {
+            total_minutes: 470,
+            ..Default::default()
+        };
+        assert_eq!(s.hours_label(), "7.8 小时");
+        let exact = SleepNight {
+            total_minutes: 480,
+            ..Default::default()
+        };
+        assert_eq!(exact.hours_label(), "8 小时");
+        assert_eq!(exact.hours(), 8.0);
+    }
+
+    #[test]
+    fn sleep_range_label_crosses_midnight() {
+        // 2024-01-02 醒来，前一晚 23:10 入睡、07:00 起床。
+        let s = SleepNight {
+            epoch_day: 19724,
+            total_minutes: 470,
+            bed_minutes: 23 * 60 + 10,
+            wake_minutes: 7 * 60,
+            ..Default::default()
+        };
+        assert_eq!(s.bed_clock(), "23:10");
+        assert_eq!(s.wake_clock(), "07:00");
+        assert_eq!(s.bed_date(), "01-01");
+        assert_eq!(s.wake_date(), "01-02");
+        assert_eq!(s.range_label(), "01-01 23:10 → 01-02 07:00");
+    }
+
+    #[test]
+    fn sleep_range_label_handles_missing_clock() {
+        let s = SleepNight {
+            total_minutes: 480,
+            ..Default::default()
+        };
+        assert!(!s.has_clock_range());
+        assert_eq!(s.range_label(), "起止时刻未记录");
+    }
+
+    #[test]
+    fn sleep_clock_normalizes_out_of_range_minutes() {
+        assert_eq!(SleepNight::clock(1440 + 30), "00:30");
+        assert_eq!(SleepNight::clock(-30), "23:30");
+    }
+
+    #[test]
+    fn epoch_day_helpers_match_java_localdate() {
+        assert_eq!(epoch_day_to_iso(0), "1970-01-01");
+        assert_eq!(epoch_day_to_iso(19723), "2024-01-01");
+        assert_eq!(epoch_day_to_date(19723), "01-01");
+        assert_eq!(epoch_day_to_date(-1), "12-31");
+        assert_eq!(millis_to_epoch_day(86_400_000 * 3 + 12), 3);
+    }
+
+    #[test]
+    fn legacy_state_defaults_to_auto_sync_on_and_autostart_unconfigured() {
+        // 用真实 AppModel 的完整 JSON，再删掉两个新增键，模拟升级前的 state.json。
+        let mut v = serde_json::to_value(AppModel::new()).unwrap();
+        let obj = v.as_object_mut().unwrap();
+        obj.remove("auto_sync");
+        obj.remove("autostart_configured");
+        let m: AppModel = serde_json::from_value(v).unwrap();
+        assert!(m.auto_sync, "老 state.json 没有该键时默认开启自动同步");
+        assert!(!m.autostart_configured, "老数据视为「从未设置过自启」，首次启动自动开");
+    }
+
+    fn usage(day: i64, source: &str, app: &str, sec: i64) -> AppUsage {
+        AppUsage {
+            day,
+            source: source.into(),
+            app: app.into(),
+            active_sec: sec,
+        }
+    }
+
+    #[test]
+    fn ymd_to_epoch_day_roundtrips_with_epoch_day_to_ymd() {
+        assert_eq!(ymd_to_epoch_day(1970, 1, 1), 0);
+        assert_eq!(ymd_to_epoch_day(2024, 1, 1), 19723);
+        assert_eq!(ymd_to_epoch_day(1969, 12, 31), -1);
+        assert_eq!(ymd_to_epoch_day(2026, 11, 7), 20764);
+        // 与已有的正向换算互逆
+        for day in [0i64, 1, 19723, 20730, -1, -366] {
+            let (y, mo, d) = epoch_day_to_ymd(day);
+            assert_eq!(ymd_to_epoch_day(y, mo, d), day, "day={day}");
+        }
+    }
+
+    #[test]
+    fn millis_to_local_day_shifts_utc_midnight_to_next_day() {
+        // UTC 2026-11-06 16:30 = 北京时间 11-07 00:30 → 本地日 11-07
+        let utc_ms = ymd_to_epoch_day(2026, 11, 6) * 86_400_000 + 16 * 3_600_000 + 1_800_000;
+        assert_eq!(millis_to_local_epoch_day(utc_ms), ymd_to_epoch_day(2026, 11, 7));
+        // UTC 2026-11-06 15:59 = 北京 23:59 → 还是 11-06
+        let utc_ms2 = utc_ms - 31 * 60_000;
+        assert_eq!(millis_to_local_epoch_day(utc_ms2), ymd_to_epoch_day(2026, 11, 6));
+    }
+
+    #[test]
+    fn merge_usage_accumulates_and_advances_cursor() {
+        // 用最近的日期，避免被 180 天裁剪清掉
+        let t = today_epoch_day();
+        let mut m = AppModel::new();
+        m.merge_usage(
+            vec![usage(t, "desktop", "msedge", 60), usage(t, "desktop", "ZCode", 120)],
+            vec![AwCursor { bucket: "b1".into(), last_id: 10 }],
+        );
+        assert_eq!(m.usage.len(), 2);
+        // 第二批同一键累加，不同键新增
+        m.merge_usage(
+            vec![usage(t, "desktop", "msedge", 30), usage(t + 1, "desktop", "msedge", 45)],
+            vec![AwCursor { bucket: "b1".into(), last_id: 12 }],
+        );
+        assert_eq!(m.usage.len(), 3);
+        assert_eq!(m.usage_seconds_on_day(t), 210);
+        assert_eq!(m.usage_seconds_on_day(t + 1), 45);
+        assert_eq!(m.aw_cursors[0].last_id, 12);
+        // 游标不能被旧值倒退
+        m.merge_usage(vec![], vec![AwCursor { bucket: "b1".into(), last_id: 5 }]);
+        assert_eq!(m.aw_cursors[0].last_id, 12);
+    }
+
+    #[test]
+    fn merge_usage_full_replaces_instead_of_accumulating() {
+        // 用最近的日期，避免被 180 天裁剪清掉
+        let t = today_epoch_day();
+        let mut m = AppModel::new();
+        m.merge_usage(
+            vec![usage(t, "desktop", "msedge", 60), usage(t, "desktop", "ZCode", 120)],
+            vec![],
+        );
+        // 推送方发的是全量：同键替换为最新总量，不同键新增
+        m.merge_usage_full(vec![
+            usage(t, "desktop", "msedge", 90),
+            usage(t, "desktop", "explorer", 15),
+        ]);
+        assert_eq!(m.usage.len(), 3);
+        assert_eq!(m.usage_seconds_on_day(t), 90 + 120 + 15);
+        // 重复推送同样的全量不会把总量翻倍（幂等）
+        m.merge_usage_full(vec![usage(t, "desktop", "msedge", 90)]);
+        assert_eq!(m.usage_seconds_on_day(t), 90 + 120 + 15);
+        // 旧直连拉取的残留也能被下一次全量推送校准回去
+        m.merge_usage_full(vec![usage(t, "desktop", "msedge", 100)]);
+        assert_eq!(
+            m.usage
+                .iter()
+                .find(|e| e.app == "msedge")
+                .unwrap()
+                .active_sec,
+            100
+        );
+    }
+
+    #[test]
+    fn usage_top_apps_and_by_source_sort_desc() {
+        let t = today_epoch_day();
+        let mut m = AppModel::new();
+        m.merge_usage(
+            vec![
+                usage(t, "desktop", "a", 100),
+                usage(t, "desktop", "b", 300),
+                usage(t, "desktop", "b", 50),
+                usage(t, "phone1", "a", 200),
+                usage(t - 200, "desktop", "c", 999), // 早于 since_day，不计
+            ],
+            vec![],
+        );
+        let top = m.usage_top_apps(t, 10);
+        assert_eq!(top[0], ("b".into(), 350));
+        assert_eq!(top[1], ("a".into(), 300));
+        let src = m.usage_by_source(t);
+        assert_eq!(src[0], ("desktop".into(), 450));
+        assert_eq!(src[1], ("phone1".into(), 200));
+    }
+
+    #[test]
+    fn usage_duration_label_switches_hours_minutes() {
+        assert_eq!(AppUsage::duration_label(45 * 60), "45 分钟");
+        assert_eq!(AppUsage::duration_label(3 * 3600 + 30 * 60), "3.5 小时");
+        assert_eq!(AppUsage::duration_label(2 * 3600), "2 小时");
+    }
+
+    #[test]
+    fn prune_usage_drops_older_than_180_days() {
+        let mut m = AppModel::new();
+        let old = today_epoch_day() - 200;
+        let recent = today_epoch_day() - 1;
+        m.merge_usage(vec![usage(old, "desktop", "x", 10), usage(recent, "desktop", "x", 20)], vec![]);
+        assert_eq!(m.usage.len(), 1);
+        assert_eq!(m.usage[0].day, recent);
     }
 }
 

@@ -14,7 +14,7 @@ use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -68,13 +68,29 @@ pub struct Announce {
     pub announce: bool,
 }
 
-/// 手机端推送给桌面端的完整快照。两种数据源分别可选。
+/// 手机端推送给桌面端的完整快照。三种数据源分别可选。
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Snapshot {
     #[serde(default)]
     pub gym: Option<GymbuddyData>,
     #[serde(default)]
     pub band: Option<ShouhuanData>,
+    /// ActivityWatch 屏幕使用数据（aw-qtui 推送，见 aw-qtui/src/vigorhubrelay.cpp）。
+    /// Option + serde(default)：老版本推的快照没有该字段也能正常解析。
+    #[serde(default)]
+    pub aw: Option<AwData>,
+}
+
+/// aw-qtui 推送的 ActivityWatch 聚合结果。
+/// `app_usage` 里每条是某天 × "desktop" 来源 × 某应用的**全量累计**有效秒数
+/// （AFK 已裁剪），重复推送同键替换不累加；`cursors` 仅作进度展示，
+/// 去重由「全量替换」语义保证，不依赖游标。
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct AwData {
+    #[serde(default)]
+    pub app_usage: Vec<crate::model::AppUsage>,
+    #[serde(default)]
+    pub cursors: Vec<crate::model::AwCursor>,
 }
 
 /// 主线程消费的事件。所有跨线程通信都收敛到这里。
@@ -100,8 +116,19 @@ static SERVER_SLOT: Mutex<Option<Arc<ServerSlot>>> = Mutex::new(None);
 /// HTTP 服务**实际**监听的端口，0 表示没在监听。
 /// 组播宣告、`/info` 响应、UI 显示都读它，保证自动顺延后协议里给的是能连上的端口。
 static ACTIVE_PORT: AtomicU16 = AtomicU16::new(0);
-/// 发现线程的停止标志（程序退出时置位）。
+/// 发现线程的停止标志（程序退出时置位）。自动同步线程也用它退出。
 static DISCOVERY_STOP: AtomicBool = AtomicBool::new(false);
+/// 已发现设备的镜像。后台自动同步线程不能读 GPUI 主线程的 `Entity<AppModel>`，
+/// 所以每条 Peer 事件在 `upsert_peer` 里同步写一份到这里。
+static KNOWN_PEERS: Mutex<Vec<crate::model::Peer>> = Mutex::new(Vec::new());
+/// 每个设备上次自动拉取的时刻：组播每 2 秒刷新一次，不能每次刷新都拉一遍快照。
+static LAST_AUTO_PULL: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+/// 后台自动同步开关（界面可关，默认开）。
+static AUTO_SYNC: AtomicBool = AtomicBool::new(true);
+/// 设备超过这个秒数没再宣告就视为离线。
+const PEER_ONLINE_SECS: i64 = 30;
+/// 同一台设备两次自动拉取的最小间隔。
+const AUTO_PULL_INTERVAL_SECS: u64 = 60;
 
 struct ServerSlot {
     stop: AtomicBool,
@@ -453,28 +480,127 @@ fn outbound_local_ip() -> std::io::Result<Ipv4Addr> {
 /// 向某个手机端 `GET /api/health-motion/v1/snapshot` 拉取并合并（后台线程，结果经事件回传）。
 pub fn request_pull(ip: String, port: u16) {
     thread::spawn(move || {
-        let url = format!("http://{ip}:{port}/api/health-motion/v1/snapshot");
-        match ureq::get(&url).timeout(Duration::from_secs(5)).call() {
-            Ok(resp) => match resp.into_string() {
-                Ok(body) => match serde_json::from_str::<Snapshot>(&body) {
-                    Ok(snap) => send_event(LanEvent::SnapshotReceived {
-                        snapshot: snap,
-                        source: format!("pull:{ip}"),
-                    }),
-                    Err(e) => send_event(LanEvent::Log(
-                        format!("拉取快照解析失败：{e}"),
-                        "error".into(),
-                    )),
-                },
-                Err(e) => send_event(LanEvent::Log(
-                    format!("读取响应失败：{e}"),
+        pull_once(&ip, port, false);
+    });
+}
+
+/// 对当前**所有在线设备**拉取一次（顶栏「立即同步」与托盘菜单共用）。
+/// 返回本次发起的目标列表；空表示还没发现设备，UI 只需提示「正在自动搜索」。
+pub fn request_pull_all() -> Vec<(String, u16)> {
+    let peers = online_peers();
+    for (ip, port) in &peers {
+        let (ip, port) = (ip.clone(), *port);
+        thread::spawn(move || pull_once(&ip, port, false));
+    }
+    peers
+}
+
+/// 真正的一次 HTTP 拉取。`quiet = true` 时失败不写日志：后台自动同步会周期性
+/// 探测，手机没开 LAN 服务时不能把日志刷屏；成功都通过 SnapshotReceived 归并。
+fn pull_once(ip: &str, port: u16, quiet: bool) -> bool {
+    let url = format!("http://{ip}:{port}/api/health-motion/v1/snapshot");
+    let result = ureq::get(&url)
+        .timeout(Duration::from_secs(5))
+        .call()
+        .map_err(|e| e.to_string())
+        .and_then(|resp| resp.into_string().map_err(|e| e.to_string()))
+        .and_then(|body| serde_json::from_str::<Snapshot>(&body).map_err(|e| e.to_string()));
+    match result {
+        Ok(snap) => {
+            send_event(LanEvent::SnapshotReceived {
+                snapshot: snap,
+                source: format!("pull:{ip}"),
+            });
+            true
+        }
+        Err(e) => {
+            if !quiet {
+                send_event(LanEvent::Log(
+                    format!("拉取 {ip}:{port} 失败：{e}"),
                     "error".into(),
-                )),
-            },
-            Err(e) => send_event(LanEvent::Log(
-                format!("拉取 {ip}:{port} 失败：{e}"),
-                "error".into(),
-            )),
+                ));
+            }
+            false
+        }
+    }
+}
+
+/// 最近 [`PEER_ONLINE_SECS`] 秒内宣告过、且地址有效的设备。
+pub fn online_peers() -> Vec<(String, u16)> {
+    let now = now_secs();
+    KNOWN_PEERS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| now - p.last_seen <= PEER_ONLINE_SECS)
+        .filter(|p| p.port != 0 && !p.ip.is_empty())
+        .map(|p| (p.ip.clone(), p.port))
+        .collect()
+}
+
+/// 距上次拉取是否已满一个间隔。抽成纯函数便于单测。
+fn pull_is_due(last: &[(String, Instant)], fingerprint: &str) -> bool {
+    last.iter()
+        .find(|(fp, _)| fp == fingerprint)
+        .map(|(_, at)| at.elapsed().as_secs() >= AUTO_PULL_INTERVAL_SECS)
+        .unwrap_or(true)
+}
+
+fn touch_pull(last: &mut Vec<(String, Instant)>, fingerprint: &str) {
+    if let Some((_, at)) = last.iter_mut().find(|(fp, _)| fp == fingerprint) {
+        *at = Instant::now();
+    } else {
+        last.push((fingerprint.to_string(), Instant::now()));
+    }
+}
+
+pub fn auto_sync() -> bool {
+    AUTO_SYNC.load(Ordering::SeqCst)
+}
+
+pub fn set_auto_sync(on: bool) {
+    AUTO_SYNC.store(on, Ordering::SeqCst);
+}
+
+/// 后台自动同步：手机组播一上线就自动定期拉快照。
+///
+/// 这是「不用填 IP」的关键一环——发现是 UDP 组播自动完成的，这里把「发现」直接
+/// 接到「拉数据」，用户既不用手填地址，也不用记得点同步按钮。失败静默、每设备
+/// 限频，手机没开 LAN 服务时不会刷屏也不会打爆网络。
+pub fn start_auto_sync() {
+    thread::spawn(|| {
+        while !DISCOVERY_STOP.load(Ordering::SeqCst) {
+            if auto_sync() {
+                let now = now_secs();
+                // 用显式循环而不是 filter+map 的迭代器链：前者要在闭包里同时
+                // 读、写 LAST_AUTO_PULL，借用检查器不允许。
+                let mut due: Vec<(String, u16)> = Vec::new();
+                {
+                    let peers = KNOWN_PEERS.lock().unwrap();
+                    let mut last = LAST_AUTO_PULL.lock().unwrap();
+                    for p in peers.iter() {
+                        if now - p.last_seen > PEER_ONLINE_SECS
+                            || p.port == 0
+                            || p.ip.is_empty()
+                            || !pull_is_due(&last, &p.fingerprint)
+                        {
+                            continue;
+                        }
+                        touch_pull(&mut last, &p.fingerprint);
+                        due.push((p.ip.clone(), p.port));
+                    }
+                }
+                for (ip, port) in due {
+                    pull_once(&ip, port, true);
+                }
+            }
+            // 3 秒一轮，用短睡切片保证 shutdown() 能及时让线程退出。
+            for _ in 0..6 {
+                if DISCOVERY_STOP.load(Ordering::SeqCst) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(500));
+            }
         }
     });
 }
@@ -552,6 +678,18 @@ pub fn apply_event(model: &mut AppModel, ev: LanEvent) {
 }
 
 fn upsert_peer(model: &mut AppModel, peer: crate::model::Peer) {
+    // 同步给后台自动同步线程（它读不到 GPUI 主线程的 Entity<AppModel>）。
+    {
+        let mut known = KNOWN_PEERS.lock().unwrap();
+        if let Some(k) = known
+            .iter_mut()
+            .find(|k| k.fingerprint == peer.fingerprint)
+        {
+            *k = peer.clone();
+        } else {
+            known.push(peer.clone());
+        }
+    }
     if let Some(p) = model
         .peers
         .iter_mut()
@@ -585,6 +723,11 @@ fn merge_snapshot(model: &mut AppModel, snap: &Snapshot) {
             b.device_mac.clone(),
         );
     }
+    if let Some(aw) = &snap.aw {
+        // 全量替换合并：重复推送同键不累加（幂等），游标仅作进度记录。
+        model.merge_usage_full(aw.app_usage.clone());
+        model.merge_usage(vec![], aw.cursors.clone());
+    }
 }
 
 #[cfg(test)]
@@ -595,6 +738,7 @@ mod tests {
     #[test]
     fn snapshot_roundtrip() {
         let snap = Snapshot {
+            aw: None,
             gym: Some(GymbuddyData {
                 records: vec![crate::model::GymRecord {
                     id: "r1".into(),
@@ -648,6 +792,71 @@ mod tests {
         assert_eq!(band.measures.len(), 1);
         assert_eq!(band.measures[0].source_id(), "band");
         assert_eq!(band.measures[0].quality, None);
+    }
+
+    #[test]
+    fn aw_snapshot_roundtrip_and_legacy_parse() {
+        let snap = Snapshot {
+            aw: Some(AwData {
+                app_usage: vec![crate::model::AppUsage {
+                    day: 20764,
+                    source: "desktop".into(),
+                    app: "msedge".into(),
+                    active_sec: 3600,
+                }],
+                cursors: vec![crate::model::AwCursor {
+                    bucket: "desktop|aw-watcher-window_PC".into(),
+                    last_id: 42,
+                }],
+            }),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&snap).unwrap();
+        // 字段名必须严格 snake_case，aw-qtui 端按这个名字拼 JSON
+        assert!(json.contains(r#""app_usage""#));
+        assert!(json.contains(r#""active_sec""#));
+        assert!(json.contains(r#""last_id""#));
+        let back: Snapshot = serde_json::from_str(&json).unwrap();
+        let aw = back.aw.unwrap();
+        assert_eq!(aw.app_usage[0].app, "msedge");
+        assert_eq!(aw.app_usage[0].active_sec, 3600);
+        assert_eq!(aw.cursors[0].last_id, 42);
+        // 老版本快照没有 aw 字段：serde(default) 必须让它解析为 None
+        let legacy: Snapshot =
+            serde_json::from_str(r#"{"gym":null,"band":null}"#).unwrap();
+        assert!(legacy.aw.is_none());
+    }
+
+    #[test]
+    fn aw_push_merge_is_idempotent_and_calibrates() {
+        use crate::model::AppUsage;
+        let t = crate::model::today_epoch_day();
+        let mk = |sec: i64| AwData {
+            app_usage: vec![
+                AppUsage { day: t, source: "desktop".into(), app: "msedge".into(), active_sec: sec },
+                AppUsage { day: t, source: "desktop".into(), app: "ZCode".into(), active_sec: 100 },
+            ],
+            cursors: vec![crate::model::AwCursor {
+                bucket: "desktop|aw-watcher-window_PC".into(),
+                last_id: 7,
+            }],
+        };
+        let mut m = AppModel::new();
+        // 模拟旧的直连拉取残留：同一天同一应用已有部分聚合
+        m.merge_usage(
+            vec![AppUsage { day: t, source: "desktop".into(), app: "msedge".into(), active_sec: 55 }],
+            vec![],
+        );
+        merge_snapshot(&mut m, &Snapshot { aw: Some(mk(300)), ..Default::default() });
+        assert_eq!(m.usage_seconds_on_day(t), 300 + 100);
+        // 重复推送同样的全量：同键替换，总量不翻倍（幂等）
+        merge_snapshot(&mut m, &Snapshot { aw: Some(mk(300)), ..Default::default() });
+        assert_eq!(m.usage_seconds_on_day(t), 300 + 100);
+        // 推送方总量变小（例如 AFK 回溯重算）也能校准回去
+        merge_snapshot(&mut m, &Snapshot { aw: Some(mk(280)), ..Default::default() });
+        assert_eq!(m.usage_seconds_on_day(t), 280 + 100);
+        // 游标被记录且不会倒退
+        assert_eq!(m.aw_cursors[0].last_id, 7);
     }
 
     #[test]
@@ -736,5 +945,62 @@ mod tests {
         let back: Announce = serde_json::from_str(&json).unwrap();
         assert_eq!(back.info.device_type, "phone");
         assert!(back.info.device_type != "desktop");
+    }
+
+    #[test]
+    fn auto_sync_toggle_roundtrip() {
+        let before = auto_sync();
+        set_auto_sync(false);
+        assert!(!auto_sync());
+        set_auto_sync(true);
+        assert!(auto_sync());
+        set_auto_sync(before);
+    }
+
+    #[test]
+    fn discovered_peer_feeds_online_mirror_and_expires() {
+        use crate::model::Peer;
+        let mk = |last_seen: i64| Peer {
+            alias: "测试机".into(),
+            fingerprint: "fp-auto-test".into(),
+            device_type: "phone".into(),
+            ip: "127.0.0.1".into(),
+            port: 18766,
+            last_seen,
+        };
+        let mut m = AppModel::new();
+        apply_event(&mut m, LanEvent::Peer(mk(now_secs())));
+        assert_eq!(m.peers.len(), 1);
+        assert!(online_peers()
+            .iter()
+            .any(|(ip, port)| ip == "127.0.0.1" && *port == 18766));
+
+        // 组播停止超过在线窗口后，后台不再对它自动拉取。
+        apply_event(
+            &mut m,
+            LanEvent::Peer(mk(now_secs() - PEER_ONLINE_SECS - 5)),
+        );
+        assert!(!online_peers().iter().any(|(ip, _)| ip == "127.0.0.1"));
+
+        KNOWN_PEERS
+            .lock()
+            .unwrap()
+            .retain(|p| p.fingerprint != "fp-auto-test");
+    }
+
+    #[test]
+    fn auto_pull_is_rate_limited_per_device() {
+        let mut last: Vec<(String, Instant)> = Vec::new();
+        assert!(pull_is_due(&last, "fp-a"), "新设备应立刻拉一次");
+        touch_pull(&mut last, "fp-a");
+        assert!(!pull_is_due(&last, "fp-a"), "刚拉过不能立刻重复拉");
+        assert!(pull_is_due(&last, "fp-b"), "另一台设备互不影响");
+        touch_pull(&mut last, "fp-b");
+
+        if let Some((_, at)) = last.iter_mut().find(|(fp, _)| fp == "fp-a") {
+            *at = Instant::now() - Duration::from_secs(AUTO_PULL_INTERVAL_SECS + 1);
+        }
+        assert!(pull_is_due(&last, "fp-a"), "超过间隔后应再拉一次");
+        assert_eq!(last.len(), 2, "同一设备不能产生重复记录");
     }
 }
