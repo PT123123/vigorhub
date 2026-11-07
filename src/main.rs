@@ -5,6 +5,8 @@
 
 mod adb;
 mod autostart;
+#[cfg(target_os = "windows")]
+mod dark_titlebar;
 mod datastore;
 mod lan;
 mod model;
@@ -34,6 +36,7 @@ fn main() {
     model.auto_start = crate::autostart::is_enabled();
 
     Application::new()
+        .with_assets(crate::ui::assets::Assets)
         .run(move |cx: &mut App| {
             bind_keys(cx);
 
@@ -69,6 +72,10 @@ fn main() {
                     root
                 },
             );
+
+            // GPUI 按系统外观画标题栏；强制 DWM 沉浸暗色，避免浅色系统下顶一条亮标题栏。
+            #[cfg(target_os = "windows")]
+            crate::dark_titlebar::force_dark("健康运动");
 
             // 初始化系统托盘：启动主线程 dispatch 任务接收托盘命令，并创建托盘图标
             if let Some(root) = root_entity {

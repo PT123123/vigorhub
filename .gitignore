@@ -8,6 +8,10 @@ state.json
 # WorkBuddy 项目内部数据（含本地笔记/路径，非源码）
 .workbuddy/
 
+# Python 工具脚本缓存
+__pycache__/
+*.pyc
+
 # 编辑器 / 系统
 .idea/
 .vscode/
