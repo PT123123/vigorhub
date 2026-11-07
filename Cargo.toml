@@ -1,0 +1,16 @@
+[package]
+name = "health-motion"
+version = "0.1.0"
+edition = "2021"
+description = "健康运动 - 桌面中转站：把手机上手环应用与 gymbuddy 的数据拉取到电脑"
+default-run = "health-motion"
+
+[[bin]]
+name = "health-motion"
+path = "src/main.rs"
+
+[dependencies]
+gpui = "0.2.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
