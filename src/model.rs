@@ -52,12 +52,44 @@ pub struct HrSample {
     pub bpm: i64,
 }
 
-/// 一次心率测量（shouhuan `measure_history` 中的 `MeasureResult`）。
+/// 一次心率测量（shouhuan `measure_history` 或 `ppg_measure_history`）。
+///
+/// `source` 是逐条来源标记："band" = 手环 BLE，"phone_ppg" = 手机闪光灯 PPG，
+/// `None` = 老数据（那时还没有来源字段，按手环处理）。刻意用 `Option` +
+/// `#[serde(default)]`：旧 `state.json` 和旧手机端推来的 JSON 里没有这两个键，
+/// 若做成必填，`store::load()` 解析失败会静默回退到 `AppModel::new()`，
+/// 等于把用户全部历史清掉。
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Measure {
     pub bpm: i64,
     pub finished_at_millis: i64,
     pub duration_sec: i64,
+    #[serde(default)]
+    pub source: Option<String>,
+    /// PPG 的信号质量 0–100；手环记录没有这个字段。
+    #[serde(default)]
+    pub quality: Option<i64>,
+}
+
+impl Measure {
+    /// 归一化来源：`None`（老数据）一律按手环算。
+    pub fn source_id(&self) -> &str {
+        self.source.as_deref().unwrap_or("band")
+    }
+
+    pub fn source_label(&self) -> &'static str {
+        if self.source_id() == "phone_ppg" {
+            "手机闪光灯"
+        } else {
+            "手环"
+        }
+    }
+
+    /// 去重键必须带上来源：手环和手机是两条独立测量流，恰好同一毫秒结束时
+    /// 不该互相吞掉，`merge_by_id` 又是「existing 优先」，先到的会永久占住键。
+    pub fn dedup_key(&self) -> String {
+        format!("{}|{}", self.finished_at_millis, self.source_id())
+    }
 }
 
 /// 一次同步/连接操作的日志条目。
@@ -191,7 +223,7 @@ impl AppModel {
             }
         }
         merge_by_id(&mut self.hr_samples, hr, |h| h.at_millis.to_string());
-        merge_by_id(&mut self.measures, measures, |m| m.finished_at_millis.to_string());
+        merge_by_id(&mut self.measures, measures, |m| m.dedup_key());
         if device_name.is_some() {
             self.device_name = device_name;
         }
@@ -253,7 +285,8 @@ pub fn now_string() -> String {
 }
 
 /// 把 Unix 秒换算成 UTC 的 月/日/时/分/秒（展示用，足够）。
-fn epoch_to_hms(secs: i64) -> (i64, i64, i64, i64, i64) {
+/// `pub` 是因为 UI 的测量记录列表也要把 `finished_at_millis` 格式化成时间。
+pub fn epoch_to_hms(secs: i64) -> (i64, i64, i64, i64, i64) {
     // 简化：用 1970 起的日数估算，仅用于日志展示，不要求时区精确
     let days = secs / 86400;
     let mut y = 1970i64;
@@ -318,6 +351,15 @@ mod tests {
     fn hr(at: i64, bpm: i64) -> HrSample {
         HrSample { at_millis: at, bpm }
     }
+    fn measure(at: i64, source: Option<&str>) -> Measure {
+        Measure {
+            bpm: 72,
+            finished_at_millis: at,
+            duration_sec: 20,
+            source: source.map(|s| s.to_string()),
+            quality: None,
+        }
+    }
 
     #[test]
     fn merge_gymbuddy_dedups_by_id() {
@@ -365,6 +407,31 @@ mod tests {
         assert_eq!(m.hr_samples.len(), 2);
         m.merge_shouhuan(vec![], vec![hr(1000, 71)], vec![], None, None); // 重复 at
         assert_eq!(m.hr_samples.len(), 2);
+    }
+
+    #[test]
+    fn merge_shouhuan_measures_keep_both_sources_on_same_millis() {
+        let mut m = AppModel::new();
+        m.merge_shouhuan(vec![], vec![], vec![measure(1000, Some("band"))], None, None);
+        // 手环和手机闪光灯恰好同一毫秒完成：两条都该留下
+        m.merge_shouhuan(vec![], vec![], vec![measure(1000, Some("phone_ppg"))], None, None);
+        assert_eq!(m.measures.len(), 2);
+        // 同一来源同一时刻仍要去重
+        m.merge_shouhuan(vec![], vec![], vec![measure(1000, Some("band"))], None, None);
+        assert_eq!(m.measures.len(), 2);
+        // 老数据（source=None）与 band 是同一个键，也不该重复
+        m.merge_shouhuan(vec![], vec![], vec![measure(1000, None)], None, None);
+        assert_eq!(m.measures.len(), 2);
+    }
+
+    #[test]
+    fn legacy_measure_json_without_source_deserializes_as_band() {
+        let raw = r#"{"bpm":80,"finished_at_millis":1700000000000,"duration_sec":30}"#;
+        let m: Measure = serde_json::from_str(raw).unwrap();
+        assert_eq!(m.source, None);
+        assert_eq!(m.quality, None);
+        assert_eq!(m.source_id(), "band");
+        assert_eq!(m.source_label(), "手环");
     }
 
     #[test]
