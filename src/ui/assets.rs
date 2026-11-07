@@ -14,8 +14,10 @@ impl AssetSource for Assets {
         let bytes: Option<&'static [u8]> = match path {
             "icons/logo.svg" => Some(&include_bytes!("../../assets/icons/logo.svg")[..]),
             "icons/overview.svg" => Some(&include_bytes!("../../assets/icons/overview.svg")[..]),
+            "icons/chart.svg" => Some(&include_bytes!("../../assets/icons/chart.svg")[..]),
             "icons/training.svg" => Some(&include_bytes!("../../assets/icons/training.svg")[..]),
             "icons/band.svg" => Some(&include_bytes!("../../assets/icons/band.svg")[..]),
+            "icons/usage.svg" => Some(&include_bytes!("../../assets/icons/usage.svg")[..]),
             "icons/lan.svg" => Some(&include_bytes!("../../assets/icons/lan.svg")[..]),
             "icons/log.svg" => Some(&include_bytes!("../../assets/icons/log.svg")[..]),
             _ => None,

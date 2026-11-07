@@ -5,6 +5,7 @@
 
 mod adb;
 mod autostart;
+mod aw;
 #[cfg(target_os = "windows")]
 mod dark_titlebar;
 mod datastore;
@@ -39,18 +40,37 @@ fn main() {
         Ok(false) => {}
         Err(e) => model.log("warn", format!("开机自启路径校正失败：{e}")),
     }
-    // 用注册表实际状态回填「开机自启」开关，避免界面与系统设置不一致
+    // 首次运行（或升级自没有该标记的旧版本）默认开启开机自启。
+    // 用户之后在界面上手动开关过就把 autostart_configured 置 true，此后启动
+    // 一律尊重用户选择，绝不擅自改回「开」。
+    if crate::autostart::needs_default_enable(
+        model.autostart_configured,
+        crate::autostart::is_enabled(),
+    ) {
+        match crate::autostart::enable() {
+            Ok(_) => {
+                model.autostart_configured = true;
+                model.log("ok", "首次运行已默认开启开机自启");
+            }
+            Err(e) => model.log("warn", format!("默认开启开机自启失败：{e}")),
+        }
+    }
+    // 用注册表实际状态回填「开机自启」开关，避免界面与系统设置不一致。
     model.auto_start = crate::autostart::is_enabled();
+    crate::lan::set_auto_sync(model.auto_sync);
+    // 「已配置」标记必须落盘，否则每次启动都会被当成首次运行。
+    let _ = store::save(&model);
 
     Application::new()
         .with_assets(crate::ui::assets::Assets)
         .run(move |cx: &mut App| {
             bind_keys(cx);
 
-            // 应用退出（窗口关闭或托盘退出）时显式收掉 LAN 线程与端口，
+            // 应用退出（窗口关闭或托盘退出）时显式收掉 LAN / AW 线程与端口，
             // 避免后台线程继续持有 socket / 注册表状态。
             cx.on_app_quit(|_| async {
                 crate::lan::shutdown();
+                crate::aw::shutdown();
                 crate::tray::remove_tray();
             })
             .detach();
@@ -69,19 +89,10 @@ fn main() {
                 },
                 |window, cx| {
                     window.set_window_title("健康运动");
-                    // 回填上次保存的手机 IP（若有），否则显示占位符
-                    let saved_ip = model.phone_ip.clone();
-                    let ip_input = cx.new(|cx| {
-                        let mut t =
-                            crate::ui::text_input::TextInput::new(cx, "手机 IP，如 192.168.1.20");
-                        if !saved_ip.is_empty() {
-                            t.set_content(&saved_ip);
-                        }
-                        t
-                    });
-                    // AppModel 需包成 Entity 再交给 RootView
+                    // 手机地址完全靠 UDP 组播自动发现，界面不再需要手填 IP 输入框。
+                    // AppModel 需包成 Entity 再交给 RootView。
                     let me = cx.new(|_| model.clone());
-                    let root = cx.new(|cx| RootView::new(me.clone(), ip_input, cx));
+                    let root = cx.new(|cx| RootView::new(me.clone(), cx));
                     root_entity = Some(root.clone());
                     model_entity = Some(me);
                     root
@@ -136,12 +147,15 @@ fn main() {
                 } else {
                     model.lan_port
                 };
+                let lan_entity = model_entity.clone();
                 cx.spawn(async move |app: &mut AsyncApp| {
                     let (tx, rx) = async_channel::unbounded::<crate::lan::LanEvent>();
                     crate::lan::set_sender(tx);
                     // 发现常驻（轻量 UDP 组播，不占 TCP 端口）；宣告里的端口由服务启动后
                     // 写入的 ACTIVE_PORT 决定，不需要在这里传固定值。
                     crate::lan::start_discovery("健康运动".into());
+                    // 发现 → 自动拉数据：手机一上线就开始同步，不用点按钮、不用填 IP。
+                    crate::lan::start_auto_sync();
                     if autostart_lan {
                         // 端口被占用时由程序自动顺延并把真实端口回写模型，不依赖外部脚本。
                         if let Err(e) = crate::lan::start_server(preferred_port) {
@@ -150,8 +164,31 @@ fn main() {
                     }
                     while let Ok(ev) = rx.recv().await {
                         let _ = app.update(|app| {
-                            model_entity.update(app, |m, cx| {
+                            lan_entity.update(app, |m, cx| {
                                 crate::lan::apply_event(m, ev);
+                                let _ = store::save(m);
+                                cx.notify();
+                            });
+                        });
+                    }
+                })
+                .detach();
+
+                // ActivityWatch 使用数据：桌面 aw-server + 手机 AW（adb 端口转发）。
+                // 启动即拉一次，之后每 5 分钟轮询；拉取线程读不到 GPUI 模型，
+                // 先把已持久化的桶游标灌给它，保证增量幂等。
+                let aw_entity = model_entity.clone();
+                cx.spawn(async move |app: &mut AsyncApp| {
+                    let (tx, rx) = async_channel::unbounded::<crate::aw::AwEvent>();
+                    crate::aw::set_sender(tx);
+                    // 先灌入启动时读到的游标，再开轮询
+                    crate::aw::sync_cursors(&model.aw_cursors);
+                    crate::aw::start_polling();
+                    while let Ok(ev) = rx.recv().await {
+                        let _ = app.update(|app| {
+                            aw_entity.update(app, |m, cx| {
+                                crate::aw::apply_event(m, ev);
+                                crate::aw::sync_cursors(&m.aw_cursors);
                                 let _ = store::save(m);
                                 cx.notify();
                             });

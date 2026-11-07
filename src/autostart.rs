@@ -3,8 +3,35 @@
 //! 仅 Windows 平台有效；非 Windows 平台提供不报错的空实现，方便跨平台编译。
 //!
 //! 版本化部署（`C:\workshop\health-motion-<版本>\`）每次都会换 exe 路径。这里在
-//! **程序启动时**自动把仍指向旧版本目录的 Run 条目重指到当前 exe，不需要部署脚本
-//! 或任何外部命令参与；也不会主动开启自启，更不会改动指向其它位置的自定义路径。
+//! **程序启动时**自动把仍指向旧位置（旧版本目录、debug 开发目录）的 Run 条目
+//! 重指到当前 exe，不需要部署脚本或任何外部命令参与。
+//!
+//! 首次运行**默认开启开机自启**（见 [`needs_default_enable`]）；用户之后在界面上
+//! 显式开关过，就永久尊重该选择，不会在下次启动时悄悄改回去。
+
+/// 启动时是否需要默认开启自启。
+///
+/// 只有「用户从未显式设置过」且「注册表里确实没有条目」时才自动开。
+/// 已开启（路径由 `refresh_if_stale` 校正）、或用户手动关过，都不再动手。
+pub fn needs_default_enable(configured: bool, currently_enabled: bool) -> bool {
+    !configured && !currently_enabled
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_enable_applies_only_on_fresh_start() {
+        // 全新安装 / 升级自没有该标记的旧版本：默认开。
+        assert!(needs_default_enable(false, false));
+        // 已经开着：只做路径校正，不重复写。
+        assert!(!needs_default_enable(false, true));
+        // 用户显式关过：绝不擅自改回去。
+        assert!(!needs_default_enable(true, false));
+        assert!(!needs_default_enable(true, true));
+    }
+}
 
 #[cfg(windows)]
 mod imp {
@@ -17,7 +44,6 @@ mod imp {
     const VALUE_NAME: &str = "health-motion";
     const RUN_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     const EXE_NAME: &str = "health-motion.exe";
-    const WORKSHOP: &str = r"C:\workshop";
 
     /// 当前可执行文件的绝对路径。
     pub fn exe_path() -> Option<PathBuf> {
@@ -52,13 +78,16 @@ mod imp {
         Ok(())
     }
 
-    /// 启动时自愈：已开启自启但指向**旧的版本化部署目录**时，重指到当前 exe。
+    /// 启动时自愈：已开启自启但指向的不是当前 exe 时，重指到当前 exe。
     ///
     /// 返回是否真的改写了注册表。满足以下全部条件才动：
     /// 1. 条目存在且非空；
-    /// 2. 值指向 `C:\workshop\` 下的 `health-motion.exe`（也就是我们自己的部署产物）；
+    /// 2. 值指向 `health-motion.exe`（也就是我们自己的产物）；
     /// 3. 与当前 exe 路径不同。
-    /// 手填的自定义路径、指向开发目录的路径一律不动，避免替用户改掉有意的配置。
+    ///
+    /// 不限目录：除了旧版本化部署目录，debug 开发跑一次默认开启后留下的
+    /// `target\debug\health-motion.exe` 也属于「我们的陈旧条目」，不重指的话
+    /// 开机会永远拉起旧构建。值名是我们的，指向别处只可能是历史版本残留。
     pub fn refresh_if_stale() -> Result<bool> {
         let current = exe_path().ok_or_else(|| anyhow::anyhow!("无法获取当前 exe 路径"))?;
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
@@ -79,10 +108,8 @@ mod imp {
         if normalized(&old) == normalized(&current.to_string_lossy()) {
             return Ok(false);
         }
-        // 只认 workshop 下本程序的 exe，`C:\workshop\` 前缀 + 文件名双重判断。
-        if !normalized(&old).starts_with(&normalized(&format!("{WORKSHOP}\\")))
-            || !normalized(&old).ends_with(EXE_NAME)
-        {
+        // 只动指向本程序 exe 的条目，其它程序的同名值一律不碰。
+        if !normalized(&old).ends_with(EXE_NAME) {
             return Ok(false);
         }
 
