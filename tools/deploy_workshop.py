@@ -11,8 +11,12 @@ deploy_workshop 保持一致：
     1. `--no-bump` 模式把 target\\release\\health-motion.exe 拷进
        C:\\workshop\\health-motion-<ver>\\health-motion.exe；
     2. 自检「exe 内嵌的 FileVersion == 目录名版本」+「exe 比 Cargo.toml 新」，
-       抓「压根没重新构建 / 先构建后 bump」这种假部署；
-    3. 若开机自启已开启且指向旧 workshop 构建，把注册表 Run 键重指到新 exe。
+       抓「压根没重新构建 / 先构建后 bump」这种假部署。
+
+这个脚本**只负责发布二进制**，不解决运行时问题：开机自启条目的路径校正、
+LAN 端口被占用时的自适应，全部由 Rust 程序自己在启动时处理（见
+src/autostart.rs 的 refresh_if_stale 与 src/lan.rs 的 bind_http_server）。
+脚本不碰注册表、不改端口配置、不调 netsh。
 
 为什么版本号必须在构建**之前**推进：
 
@@ -45,7 +49,7 @@ deploy_workshop 保持一致：
 
     python tools/deploy_workshop.py --bump-only   # 1) 先推进版本号并写回 Cargo.toml
     cargo build --release                         # 2) 用新版本号构建
-    python tools/deploy_workshop.py --no-bump     # 3) 拷贝 + 自检 + 重指自启
+    python tools/deploy_workshop.py --no-bump     # 3) 拷贝 + 自检
     python tools/deploy_workshop.py --run-latest  # 4) 启动版本号最新的那份部署
 """
 import argparse
@@ -65,10 +69,6 @@ BINARY = os.path.join(ROOT, "target", "release", "health-motion.exe")
 WORKSHOP = r"C:\workshop"
 APP_NAME = "health-motion"
 EXE_NAME = "health-motion.exe"
-
-RUN_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
-RUN_VALUE = "health-motion"
-
 
 # ---------------- 版本号读写（只动 [package] 段，且逐字节保留其余内容） ----------------
 
@@ -211,43 +211,6 @@ def running_instances():
         return []
 
 
-# ---------------- 开机自启重指 ----------------
-
-def refresh_autostart(dest_exe):
-    """若开机自启已开启且指向旧 workshop 构建，把 Run 键重指到本次部署的 exe。
-
-    版本化目录每次部署都会换路径，不重指的话开机启动的永远是旧目录那份。
-    只在「键已存在、且值指向 C:\\workshop 下的 health-motion.exe」时才写，
-    不主动开启自启，也不碰用户自定义的其它路径。
-    """
-    try:
-        import winreg
-    except ImportError:
-        return  # 非 Windows
-
-    try:
-        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_PATH, 0,
-                             winreg.KEY_READ | winreg.KEY_SET_VALUE)
-    except OSError:
-        return  # Run 键不存在（未开启自启），什么都不做
-
-    with key:
-        try:
-            old, _ = winreg.QueryValueEx(key, RUN_VALUE)
-        except FileNotFoundError:
-            return
-        old_path = old.strip().strip('"')
-        if not old_path.lower().endswith("health-motion.exe"):
-            return
-        if not old_path.lower().startswith(WORKSHOP.lower() + "\\"):
-            return  # 指向开发目录等自定义路径，交给用户自己决定
-        if os.path.normcase(os.path.abspath(old_path)) == os.path.normcase(os.path.abspath(dest_exe)):
-            return
-        new = f'"{dest_exe}"'
-        winreg.SetValueEx(key, RUN_VALUE, 0, winreg.REG_SZ, new)
-        print(f"[autostart] 开机自启已重指：{old_path} -> {dest_exe}")
-
-
 # ---------------- 启动最近一次部署 ----------------
 
 def run_latest():
@@ -351,7 +314,8 @@ def main() -> None:
     else:
         print(f"[check] exe 内嵌 FileVersion = {embedded}，与目录名一致 ✔")
 
-    refresh_autostart(dest_exe)
+    # 开机自启路径校正由程序启动时自己完成（src/autostart.rs::refresh_if_stale），
+    # 这个脚本不碰注册表。
 
 
 if __name__ == "__main__":

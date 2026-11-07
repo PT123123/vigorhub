@@ -32,6 +32,13 @@ fn main() {
     model.connected = false;
     model.status = "未连接".to_string();
     model.adb_path = String::new();
+    // 版本化部署会换 exe 路径：启动时把指向旧目录的开机自启条目重指到当前 exe。
+    // 这一步在程序内完成，不依赖部署脚本 / 外部命令。
+    match crate::autostart::refresh_if_stale() {
+        Ok(true) => model.log("ok", "开机自启已重指到当前版本"),
+        Ok(false) => {}
+        Err(e) => model.log("warn", format!("开机自启路径校正失败：{e}")),
+    }
     // 用注册表实际状态回填「开机自启」开关，避免界面与系统设置不一致
     model.auto_start = crate::autostart::is_enabled();
 
@@ -39,6 +46,14 @@ fn main() {
         .with_assets(crate::ui::assets::Assets)
         .run(move |cx: &mut App| {
             bind_keys(cx);
+
+            // 应用退出（窗口关闭或托盘退出）时显式收掉 LAN 线程与端口，
+            // 避免后台线程继续持有 socket / 注册表状态。
+            cx.on_app_quit(|_| async {
+                crate::lan::shutdown();
+                crate::tray::remove_tray();
+            })
+            .detach();
 
             let bounds = Bounds::centered(None, size(px(1024.0), px(700.0)), cx);
             let mut root_entity: Option<Entity<RootView>> = None;
@@ -116,13 +131,20 @@ fn main() {
                 // 初始化局域网同步：主线程 dispatch 任务接收 LAN 事件，并启动发现 + 伴随服务器
                 let model_entity = model_entity.clone().expect("model entity");
                 let autostart_lan = model.lan_enabled;
+                let preferred_port = if model.lan_port == 0 {
+                    crate::lan::DEFAULT_HTTP_PORT
+                } else {
+                    model.lan_port
+                };
                 cx.spawn(async move |app: &mut AsyncApp| {
                     let (tx, rx) = async_channel::unbounded::<crate::lan::LanEvent>();
                     crate::lan::set_sender(tx);
-                    // 发现常驻（轻量 UDP 组播，不占 TCP 端口）；伴随服务器按上次开关状态决定
-                    crate::lan::start_discovery("健康运动".into(), crate::lan::DEFAULT_HTTP_PORT);
+                    // 发现常驻（轻量 UDP 组播，不占 TCP 端口）；宣告里的端口由服务启动后
+                    // 写入的 ACTIVE_PORT 决定，不需要在这里传固定值。
+                    crate::lan::start_discovery("健康运动".into());
                     if autostart_lan {
-                        if let Err(e) = crate::lan::start_server(crate::lan::DEFAULT_HTTP_PORT) {
+                        // 端口被占用时由程序自动顺延并把真实端口回写模型，不依赖外部脚本。
+                        if let Err(e) = crate::lan::start_server(preferred_port) {
                             eprintln!("局域网服务启动失败：{e}");
                         }
                     }
