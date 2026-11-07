@@ -467,6 +467,8 @@ mod tests {
                     bpm: 80,
                     finished_at_millis: 1,
                     duration_sec: 30,
+                    source: Some("phone_ppg".into()),
+                    quality: Some(88),
                 }],
                 device_name: Some("Mi Band".into()),
                 device_mac: Some("AA:BB".into()),
@@ -480,6 +482,22 @@ mod tests {
         assert_eq!(band.hr_samples.len(), 1);
         assert_eq!(band.measures.len(), 1);
         assert_eq!(band.device_name.as_deref(), Some("Mi Band"));
+        // 来源与信号质量必须能穿过 LAN 快照的 JSON 往返
+        assert_eq!(band.measures[0].source_id(), "phone_ppg");
+        assert_eq!(band.measures[0].source_label(), "手机闪光灯");
+        assert_eq!(band.measures[0].quality, Some(88));
+    }
+
+    #[test]
+    fn snapshot_accepts_legacy_measures_without_source() {
+        // 旧版手机端推来的 measures 没有 source / quality：Option + serde(default)
+        // 必须让它照常解析，而不是整段 400 失败、把这一批历史全丢掉
+        let raw = r#"{"band":{"sleeps":[],"hr_samples":[],"measures":[{"bpm":72,"finished_at_millis":1,"duration_sec":20}]}}"#;
+        let snap: Snapshot = serde_json::from_str(raw).unwrap();
+        let band = snap.band.unwrap();
+        assert_eq!(band.measures.len(), 1);
+        assert_eq!(band.measures[0].source_id(), "band");
+        assert_eq!(band.measures[0].quality, None);
     }
 
     #[test]

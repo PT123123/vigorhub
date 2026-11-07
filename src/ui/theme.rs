@@ -40,6 +40,10 @@ pub const RED_DARK: u32 = 0xC93F3B;
 pub const ORANGE: u32 = 0xE9A23B;
 /// 笔记 / 评分。
 pub const PURPLE: u32 = 0xA78BFA;
+/// 心率来源：手环 BLE（与手机端 `HeartRateSource.BAND` 对应）。
+pub const HR_SOURCE_BAND: u32 = 0x4F8CFF;
+/// 心率来源：手机闪光灯 PPG（与手机端 `HeartRateSource.PHONE_PPG` 对应）。
+pub const HR_SOURCE_PPG: u32 = 0xA78BFA;
 /// 关闭态按钮的中性灰。
 pub const SLATE: u32 = 0x475569;
 pub const SLATE_DARK: u32 = 0x3A4658;

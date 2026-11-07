@@ -22,7 +22,7 @@
 - 🌙 深色主题：配色集中在 `src/ui/theme.rs`，Windows 原生标题栏也强制沉浸暗色
 - 🎨 自带应用图标：exe / 任务栏 / 托盘 / 侧边栏共用同一套「心电波形」图案
 - 🛠️ 提供 `just` 任务（`build` / `run` / `clean` / `test` / `icon` / `release` / `bump-version` / `deploy-workshop` / `run-workshop`），部署到版本化目录 `C:\workshop\health-motion-<版本>`
-- 🧪 内置 20 个单元测试覆盖数据解析、去重合并与局域网快照归并逻辑
+- 🧪 内置 25 个单元测试覆盖数据解析、去重合并、来源标注与局域网快照归并逻辑
 
 ---
 
@@ -93,7 +93,8 @@
   "band": {
     "sleeps":      [ { "epoch_day": 1, "total_minutes": 480, "...": "..." } ],
     "hr_samples":  [ { "at_millis": 1, "bpm": 70 } ],
-    "measures":    [ { "bpm": 80, "finished_at_millis": 1, "duration_sec": 30 } ],
+    "measures":    [ { "bpm": 80, "finished_at_millis": 1, "duration_sec": 30, "source": "band" },
+                     { "bpm": 76, "finished_at_millis": 5, "duration_sec": 20, "source": "phone_ppg", "quality": 87 } ],
     "device_name": "Mi Band",
     "device_mac":  "AA:BB:CC:DD:EE:FF"
   }
@@ -102,6 +103,8 @@
 
 - `gym` 与 `band` 任一可缺省（用 `#[serde(default)]` 处理），只推一种数据源也可以。
 - 字段含义与「支持的数据结构」一节中 gymbuddy / 手环的字段一致；手机端按同样命名序列化即可无缝归并。
+- **`measures[].source` 是逐条来源**：`"band"` = 手环 BLE 测量，`"phone_ppg"` = 手机摄像头 + 闪光灯 PPG 测量；后者另有可选 `quality`（0–100 信号质量）。`model::Measure` 里这两个字段是 `Option` + `serde(default)`，旧版手机端不带它们也能解析，不会静默丢整批数据。UI 的「心率测量记录」列表按来源分色（蓝=手环 / 紫=手机闪光灯）。
+- 去重键从 `finished_at_millis` 改成 `finished_at_millis|source`：两条测量流恰好同一毫秒结束时不会互相吞掉。
 - 桌面端收到推送 / 拉取后，会调用与 WiFi ADB 同步完全相同的去重合并逻辑（`merge_gymbuddy` / `merge_shouhuan`），所以两种来源的数据会自然合并、不会重复。
 
 > **手机端接入现状**：手环应用（`shouhuan` 仓库）的 `relay/` 模块已按本契约实现 ——
@@ -270,8 +273,13 @@ GPUI 在 Windows 上按系统外观绘制原生标题栏，因此额外用 `src/
 | --- | --- |
 | `sleep_history` | `epochDay,totalMinutes,score,bedMinutes,wakeMinutes,deepMinutes,lightMinutes,remMinutes,awakeMinutes` |
 | `heart_rate_series` | `atMillis,bpm` |
-| `measure_history` | `bpm,finishedAtMillis,durationSec` |
+| `measure_history` | `bpm,finishedAtMillis,durationSec`（手环 BLE，**固定 3 列，别加列**） |
+| `ppg_measure_history` | `bpm,finishedAtMillis,durationSec,quality`（手机闪光灯 PPG，独立 key） |
 | `device_name` / `device_mac` | 普通字符串 |
+
+> PPG 记录刻意另开一个 key：`measure_history` 的列数是跨端契约，给它追加一列来源
+> 会让旧版解析把新记录整行丢掉。桌面端 `sources/shouhuan.rs` 读两个 key 后合并成
+> 一条带 `source` 的时间线，UI 再逐条标注。
 
 ---
 

@@ -4,7 +4,13 @@
 //! - `device_name` / `device_mac`：普通字符串
 //! - `sleep_history`：CSV，每行 9 列 `epochDay,totalMinutes,score,bedMinutes,wakeMinutes,deepMinutes,lightMinutes,remMinutes,awakeMinutes`
 //! - `heart_rate_series`：CSV，每行 2 列 `atMillis,bpm`
-//! - `measure_history`：CSV，每行 3 列 `bpm,finishedAtMillis,durationSec`
+//! - `measure_history`：CSV，每行 3 列 `bpm,finishedAtMillis,durationSec`（手环 BLE 测量）
+//! - `ppg_measure_history`：CSV，每行 4 列 `bpm,finishedAtMillis,durationSec,quality`
+//!   （手机摄像头 + 闪光灯 PPG 测量）
+//!
+//! 两个测量 key **刻意分开**：`measure_history` 的 3 列是跨端契约，给它追加
+//! 一列来源会让旧版手机端/桌面端把整批记录丢掉。桌面端靠 key 名判断来源，
+//! 再把两份合并成一条带 `source` 的时间线。
 
 use std::collections::HashMap;
 
@@ -19,6 +25,7 @@ use crate::model::{HrSample, Measure, SleepNight};
 pub struct ShouhuanData {
     pub sleeps: Vec<SleepNight>,
     pub hr_samples: Vec<HrSample>,
+    /// 手环 + 手机闪光灯的测量记录，逐条带 `Measure.source`。
     pub measures: Vec<Measure>,
     pub device_name: Option<String>,
     pub device_mac: Option<String>,
@@ -30,7 +37,13 @@ pub fn parse_pb(bytes: &[u8]) -> Result<ShouhuanData> {
 
     let sleeps = parse_sleep(prefs.get("sleep_history").and_then(|v| v.as_str()));
     let hr = parse_hr(prefs.get("heart_rate_series").and_then(|v| v.as_str()));
-    let measures = parse_measure(prefs.get("measure_history").and_then(|v| v.as_str()));
+    let mut measures = parse_measure(
+        prefs.get("measure_history").and_then(|v| v.as_str()),
+        "band",
+    );
+    measures.extend(parse_ppg_measure(
+        prefs.get("ppg_measure_history").and_then(|v| v.as_str()),
+    ));
     let device_name = prefs
         .get("device_name")
         .and_then(|v| v.as_str())
@@ -99,8 +112,8 @@ fn parse_hr(raw: Option<&str>) -> Vec<HrSample> {
     out
 }
 
-/// 心率测量记录：3 列 CSV
-fn parse_measure(raw: Option<&str>) -> Vec<Measure> {
+/// 手环心率测量记录：3 列 CSV。`source` 由调用方给（固定 "band"）。
+fn parse_measure(raw: Option<&str>, source: &str) -> Vec<Measure> {
     let mut out = Vec::new();
     let Some(raw) = raw else {
         return out;
@@ -118,6 +131,38 @@ fn parse_measure(raw: Option<&str>) -> Vec<Measure> {
                 bpm,
                 finished_at_millis: fin,
                 duration_sec: dur,
+                source: Some(source.to_string()),
+                quality: None,
+            });
+        }
+    }
+    out
+}
+
+/// 手机闪光灯 PPG 测量记录：4 列 CSV（兼容早期 3 列，quality 记 None）。
+///
+/// 列数判断只作用于这个**独立 key**，不会碰 `measure_history` 的 3 列契约。
+fn parse_ppg_measure(raw: Option<&str>) -> Vec<Measure> {
+    let mut out = Vec::new();
+    let Some(raw) = raw else {
+        return out;
+    };
+    for line in raw.lines() {
+        let p: Vec<&str> = line.split(',').collect();
+        if p.len() != 3 && p.len() != 4 {
+            continue;
+        }
+        let bpm = p[0].trim().parse::<i64>().ok();
+        let fin = p[1].trim().parse::<i64>().ok();
+        let dur = p[2].trim().parse::<i64>().ok();
+        let quality = p.get(3).and_then(|s| s.trim().parse::<i64>().ok());
+        if let (Some(bpm), Some(fin), Some(dur)) = (bpm, fin, dur) {
+            out.push(Measure {
+                bpm,
+                finished_at_millis: fin,
+                duration_sec: dur,
+                source: Some("phone_ppg".to_string()),
+                quality,
             });
         }
     }
@@ -190,9 +235,43 @@ mod tests {
         assert_eq!(d.measures.len(), 1);
         assert_eq!(d.measures[0].bpm, 80);
         assert_eq!(d.measures[0].duration_sec, 30);
+        assert_eq!(d.measures[0].source_id(), "band");
+        assert_eq!(d.measures[0].quality, None);
 
         assert_eq!(d.device_name.as_deref(), Some("Mi Band 7"));
         assert_eq!(d.device_mac.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
+    }
+
+    #[test]
+    fn parse_merges_ppg_history_with_source_and_quality() {
+        let buf = build_prefs(&[
+            ("measure_history", "80,1700000000000,30"),
+            (
+                "ppg_measure_history",
+                "76,1700000005000,20,87\n74,1700000009000,15,62",
+            ),
+        ]);
+        let d = parse_pb(&buf).unwrap();
+        assert_eq!(d.measures.len(), 3);
+        let ppg: Vec<&Measure> = d
+            .measures
+            .iter()
+            .filter(|m| m.source_id() == "phone_ppg")
+            .collect();
+        assert_eq!(ppg.len(), 2);
+        assert_eq!(ppg[0].bpm, 76);
+        assert_eq!(ppg[0].quality, Some(87));
+        assert_eq!(ppg[0].source_label(), "手机闪光灯");
+        assert_eq!(d.measures[0].source_id(), "band");
+    }
+
+    #[test]
+    fn parse_ppg_accepts_three_column_legacy_rows() {
+        let buf = build_prefs(&[("ppg_measure_history", "70,1700000000000,20")]);
+        let d = parse_pb(&buf).unwrap();
+        assert_eq!(d.measures.len(), 1);
+        assert_eq!(d.measures[0].quality, None);
+        assert_eq!(d.measures[0].source_id(), "phone_ppg");
     }
 
     #[test]
@@ -217,4 +296,3 @@ mod tests {
         assert_eq!(d.device_mac, None);
     }
 }
-

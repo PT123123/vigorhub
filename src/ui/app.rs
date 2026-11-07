@@ -6,7 +6,7 @@ use gpui::{
 };
 use gpui::prelude::*;
 
-use crate::model::AppModel;
+use crate::model::{AppModel, Measure};
 use crate::store;
 use crate::ui::text_input::TextInput;
 use crate::ui::theme;
@@ -566,6 +566,83 @@ impl RootView {
                     .child(stat_card("心率测量", m.measures.len() as f32, rgb(theme::RED))),
             )
             .child(self.hr_chart(m))
+            .child(self.measure_list(m))
+    }
+
+    /// 心率测量记录：手环 + 手机闪光灯合并成一条时间线，逐条标来源。
+    ///
+    /// 之前 `measures` 只被画成一个数量统计卡，bpm / 时刻 / 耗时一个都不显示；
+    /// 现在两种来源的数据混在一起，不标出处就没法判断某个读数该信哪个。
+    fn measure_list(&self, m: &AppModel) -> impl gpui::IntoElement {
+        let stamp = |ms: i64| {
+            let (h, min, _s, mo, d) = crate::model::epoch_to_hms(ms / 1000);
+            format!("{mo:02}-{d:02} {h:02}:{min:02}")
+        };
+        let mut sorted: Vec<&Measure> = m.measures.iter().collect();
+        sorted.sort_by(|a, b| b.finished_at_millis.cmp(&a.finished_at_millis));
+        let shown: Vec<_> = sorted
+            .iter()
+            .take(12)
+            .map(|r| {
+                let color = if r.source_id() == "phone_ppg" {
+                    theme::HR_SOURCE_PPG
+                } else {
+                    theme::HR_SOURCE_BAND
+                };
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.))
+                    .p(px(8.))
+                    .bg(rgb(theme::CARD))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER))
+                    .child(
+                        div()
+                            .w(px(112.))
+                            .text_size(px(12.))
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child(stamp(r.finished_at_millis)),
+                    )
+                    .child(
+                        div()
+                            .w(px(84.))
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(theme::RED))
+                            .child(format!("{} BPM", r.bpm)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(12.))
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child(format!("耗时 {}s", r.duration_sec)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(color))
+                            .child(r.source_label().to_string()),
+                    )
+            })
+            .collect();
+
+        let count = shown.len();
+        let body = if count == 0 {
+            div()
+                .text_size(px(13.))
+                .text_color(rgb(theme::TEXT_MUTED))
+                .child("还没有心率测量记录".to_string())
+        } else {
+            div().flex().flex_col().gap(px(4.)).children(shown)
+        };
+        section(
+            &format!("心率测量记录（最近 {count} / 共 {} 条 · 蓝=手环 紫=手机闪光灯）", m.measures.len()),
+            body,
+        )
     }
 
     fn hr_chart(&self, m: &AppModel) -> impl gpui::IntoElement {
