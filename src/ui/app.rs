@@ -2,13 +2,14 @@
 
 use gpui::{
     App, AsyncApp, ClickEvent, Context, Entity, Focusable, FocusHandle, FontWeight, Render, Rgba,
-    SharedString, Window, div, px, rgb, white,
+    SharedString, Window, div, px, rgb, svg,
 };
 use gpui::prelude::*;
 
 use crate::model::AppModel;
 use crate::store;
 use crate::ui::text_input::TextInput;
+use crate::ui::theme;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -194,9 +195,9 @@ impl Render for RootView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         let model = (*self.model.read(cx)).clone();
         let status_color = if model.connected {
-            rgb(0x1a7f37)
+            rgb(theme::GREEN)
         } else {
-            rgb(0xb42318)
+            rgb(theme::RED)
         };
 
         div()
@@ -205,8 +206,8 @@ impl Render for RootView {
             .flex_row()
             .h_full()
             .w_full()
-            .bg(rgb(0xf2f3f5))
-            .text_color(rgb(0x222222))
+            .bg(rgb(theme::ROOT))
+            .text_color(rgb(theme::TEXT))
             // ===== 侧边栏 =====
             .child(
                 div()
@@ -214,20 +215,31 @@ impl Render for RootView {
                     .flex_col()
                     .w(px(150.))
                     .h_full()
-                    .bg(rgb(0x1f2430))
-                    .text_color(white())
+                    .bg(rgb(theme::SIDEBAR))
+                    .text_color(rgb(theme::BUTTON_TEXT))
                     .child(
                         div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
                             .p(px(16.))
                             .text_size(px(18.))
                             .font_weight(FontWeight::BOLD)
+                            .child(
+                                svg()
+                                    .path("icons/logo.svg")
+                                    .w(px(22.))
+                                    .h(px(22.))
+                                    .text_color(rgb(theme::ACCENT)),
+                            )
                             .child("健康运动"),
                     )
-                    .children(self.tab_button("概览", self.active_tab == Tab::Overview, cx.listener(Self::show_overview)))
-                    .children(self.tab_button("训练", self.active_tab == Tab::Training, cx.listener(Self::show_training)))
-                    .children(self.tab_button("手环", self.active_tab == Tab::Band, cx.listener(Self::show_band)))
-                    .children(self.tab_button("局域网", self.active_tab == Tab::Lan, cx.listener(Self::show_lan)))
-                    .children(self.tab_button("日志", self.active_tab == Tab::Log, cx.listener(Self::show_log))),
+                    .children(self.tab_button("icons/overview.svg", "概览", self.active_tab == Tab::Overview, cx.listener(Self::show_overview)))
+                    .children(self.tab_button("icons/training.svg", "训练", self.active_tab == Tab::Training, cx.listener(Self::show_training)))
+                    .children(self.tab_button("icons/band.svg", "手环", self.active_tab == Tab::Band, cx.listener(Self::show_band)))
+                    .children(self.tab_button("icons/lan.svg", "局域网", self.active_tab == Tab::Lan, cx.listener(Self::show_lan)))
+                    .children(self.tab_button("icons/log.svg", "日志", self.active_tab == Tab::Log, cx.listener(Self::show_log))),
             )
             // ===== 主区域 =====
             .child(
@@ -244,9 +256,9 @@ impl Render for RootView {
                             .items_center()
                             .gap(px(10.))
                             .p(px(12.))
-                            .bg(white())
+                            .bg(rgb(theme::TOPBAR))
                             .border_b_1()
-                            .border_color(rgb(0xe2e4e8))
+                            .border_color(rgb(theme::BORDER))
                             .child(
                                 div()
                                     .w(px(220.))
@@ -263,7 +275,7 @@ impl Render for RootView {
                             .child(
                                 div()
                                     .text_size(px(12.))
-                                    .text_color(rgb(0x888888))
+                                    .text_color(rgb(theme::TEXT_MUTED))
                                     .child(format!(
                                         "最近同步：{}",
                                         model.last_sync_at.clone().unwrap_or_else(|| "无".into())
@@ -304,24 +316,41 @@ impl RootView {
     /// 侧栏按钮：返回包含单个按钮的迭代器（以便用 .children 拼接）。
     fn tab_button(
         &self,
+        icon_path: &'static str,
         label: &str,
         active: bool,
         on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Vec<impl gpui::IntoElement> {
         let bg = if active {
-            rgb(0x2f6fed)
+            rgb(theme::ACCENT)
         } else {
-            rgb(0x1f2430)
+            rgb(theme::SIDEBAR)
+        };
+        let icon_color = if active {
+            rgb(theme::BUTTON_TEXT)
+        } else {
+            rgb(theme::TEXT_MUTED)
         };
         vec![div()
             .id(SharedString::from(label.to_string()))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.))
             .p(px(12.))
             .px(px(16.))
             .bg(bg)
             .text_size(px(14.))
             .cursor_pointer()
             .on_click(on_click)
-            .hover(|s| s.bg(if active { rgb(0x2f6fed) } else { rgb(0x2b3140) }))
+            .hover(|s| s.bg(if active { rgb(theme::ACCENT_DARK) } else { rgb(theme::CARD_HOVER) }))
+            .child(
+                svg()
+                    .path(icon_path)
+                    .w(px(16.))
+                    .h(px(16.))
+                    .text_color(icon_color),
+            )
             .child(label.to_string())]
     }
 
@@ -331,9 +360,10 @@ impl RootView {
             .p(px(8.))
             .px(px(18.))
             .h(px(34.))
-            .bg(rgb(0x2f6fed))
+            .bg(rgb(theme::ACCENT))
+            .hover(|s| s.bg(rgb(theme::ACCENT_DARK)))
             .rounded(px(6.))
-            .text_color(white())
+            .text_color(rgb(theme::BUTTON_TEXT))
             .text_size(px(14.))
             .font_weight(FontWeight::BOLD)
             .cursor_pointer()
@@ -345,7 +375,7 @@ impl RootView {
     fn autostart_button(&self, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         let enabled = self.model.read(cx).auto_start;
         let label = if enabled { "开机自启：开" } else { "开机自启：关" };
-        let bg = if enabled { rgb(0x1a7f37) } else { rgb(0x6b7280) };
+        let bg = if enabled { rgb(theme::GREEN) } else { rgb(theme::SLATE) };
         div()
             .id("autostart-button")
             .p(px(8.))
@@ -353,12 +383,12 @@ impl RootView {
             .h(px(34.))
             .bg(bg)
             .rounded(px(6.))
-            .text_color(white())
+            .text_color(rgb(theme::BUTTON_TEXT))
             .text_size(px(13.))
             .font_weight(FontWeight::BOLD)
             .cursor_pointer()
             .on_click(cx.listener(Self::toggle_autostart))
-            .hover(|s| s.bg(if enabled { rgb(0x15632b) } else { rgb(0x4b5563) }))
+            .hover(|s| s.bg(if enabled { rgb(theme::GREEN_DARK) } else { rgb(theme::SLATE_DARK) }))
             .child(label)
     }
 
@@ -385,11 +415,11 @@ impl RootView {
                     .flex()
                     .flex_row()
                     .gap(px(12.))
-                    .child(stat_card("训练记录", total_records as f32, rgb(0x2f6fed)))
-                    .child(stat_card("笔记", total_notes as f32, rgb(0x7a5af8)))
-                    .child(stat_card("睡眠晚数", total_sleep as f32, rgb(0x1a7f37)))
-                    .child(stat_card("心率样本", total_hr as f32, rgb(0xd9730a)))
-                    .child(stat_card("心率测量", total_measure as f32, rgb(0xb42318))),
+                    .child(stat_card("训练记录", total_records as f32, rgb(theme::ACCENT)))
+                    .child(stat_card("笔记", total_notes as f32, rgb(theme::PURPLE)))
+                    .child(stat_card("睡眠晚数", total_sleep as f32, rgb(theme::GREEN)))
+                    .child(stat_card("心率样本", total_hr as f32, rgb(theme::ORANGE)))
+                    .child(stat_card("心率测量", total_measure as f32, rgb(theme::RED))),
             )
             .child(self.recent_training_chart(m))
             .child(self.sleep_chart(m))
@@ -413,7 +443,7 @@ impl RootView {
             .into_iter()
             .rev()
             .collect();
-        section("最近训练（按训练日）", bars(&rows, 0x2f6fed))
+        section("最近训练（按训练日）", bars(&rows, theme::ACCENT))
     }
 
     fn sleep_chart(&self, m: &AppModel) -> impl gpui::IntoElement {
@@ -432,7 +462,7 @@ impl RootView {
             .into_iter()
             .rev()
             .collect();
-        section("最近睡眠（时长/分钟）", bars(&rows, 0x1a7f37))
+        section("最近睡眠（时长/分钟）", bars(&rows, theme::GREEN))
     }
 
     // ---- 训练 ----
@@ -461,11 +491,11 @@ impl RootView {
                     .flex_row()
                     .gap(px(10.))
                     .p(px(8.))
-                    .bg(white())
+                    .bg(rgb(theme::CARD))
                     .rounded(px(6.))
                     .border_1()
-                    .border_color(rgb(0xe2e4e8))
-                    .child(div().w(px(96.)).text_size(px(13.)).text_color(rgb(0x555555)).child(r.date.clone()))
+                    .border_color(rgb(theme::BORDER))
+                    .child(div().w(px(96.)).text_size(px(13.)).text_color(rgb(theme::TEXT_MUTED)).child(r.date.clone()))
                     .child(div().flex_1().text_size(px(14.)).child(format!(
                         "{} / {}  {}×{}kg",
                         r.action.clone().unwrap_or_default(),
@@ -473,7 +503,7 @@ impl RootView {
                         r.reps.unwrap_or(0),
                         r.weight.unwrap_or(0.0)
                     )))
-                    .child(div().w(px(120.)).text_size(px(12.)).text_color(rgb(0x999999)).child(r.note.clone().unwrap_or_default()))
+                    .child(div().w(px(120.)).text_size(px(12.)).text_color(rgb(theme::TEXT_DIM)).child(r.note.clone().unwrap_or_default()))
             }))
             .child(
                 div()
@@ -521,19 +551,19 @@ impl RootView {
                     .flex()
                     .flex_row()
                     .gap(px(12.))
-                    .child(stat_card("睡眠晚数", m.sleeps.len() as f32, rgb(0x1a7f37)))
-                    .child(stat_card("平均睡眠/分", avg_sleep, rgb(0x1a7f37)))
-                    .child(stat_card("平均睡眠分", avg_score, rgb(0x7a5af8))),
+                    .child(stat_card("睡眠晚数", m.sleeps.len() as f32, rgb(theme::GREEN)))
+                    .child(stat_card("平均睡眠/分", avg_sleep, rgb(theme::GREEN)))
+                    .child(stat_card("平均睡眠分", avg_score, rgb(theme::PURPLE))),
             )
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .gap(px(12.))
-                    .child(stat_card("心率样本", m.hr_samples.len() as f32, rgb(0xd9730a)))
-                    .child(stat_card("最高心率", max_hr as f32, rgb(0xb42318)))
-                    .child(stat_card("最低心率", min_hr as f32, rgb(0x2f6fed)))
-                    .child(stat_card("心率测量", m.measures.len() as f32, rgb(0xb42318))),
+                    .child(stat_card("心率样本", m.hr_samples.len() as f32, rgb(theme::ORANGE)))
+                    .child(stat_card("最高心率", max_hr as f32, rgb(theme::RED)))
+                    .child(stat_card("最低心率", min_hr as f32, rgb(theme::ACCENT)))
+                    .child(stat_card("心率测量", m.measures.len() as f32, rgb(theme::RED))),
             )
             .child(self.hr_chart(m))
     }
@@ -552,7 +582,7 @@ impl RootView {
             .iter()
             .map(|(h, (sum, n))| (format!("{h:02}时"), sum / *n as f32))
             .collect();
-        section("全天平均心率（按小时）", bars(&rows, 0xd9730a))
+        section("全天平均心率（按小时）", bars(&rows, theme::ORANGE))
     }
 
     // ---- 局域网 ----
@@ -565,12 +595,12 @@ impl RootView {
             "服务未启动".to_string()
         };
         let status_color = if enabled {
-            rgb(0x1a7f37)
+            rgb(theme::GREEN)
         } else {
-            rgb(0xb42318)
+            rgb(theme::RED)
         };
         let toggle_label = if enabled { "停止服务" } else { "启动服务" };
-        let toggle_bg = if enabled { rgb(0xb42318) } else { rgb(0x1a7f37) };
+        let toggle_bg = if enabled { rgb(theme::RED) } else { rgb(theme::GREEN) };
 
         div()
             .flex()
@@ -601,8 +631,9 @@ impl RootView {
                             .px(px(16.))
                             .h(px(34.))
                             .bg(toggle_bg)
+                            .hover(|s| s.bg(if enabled { rgb(theme::RED_DARK) } else { rgb(theme::GREEN_DARK) }))
                             .rounded(px(6.))
-                            .text_color(white())
+                            .text_color(rgb(theme::BUTTON_TEXT))
                             .text_size(px(13.))
                             .font_weight(FontWeight::BOLD)
                         .cursor_pointer()
@@ -613,7 +644,7 @@ impl RootView {
             .child(
                 div()
                     .text_size(px(12.))
-                    .text_color(rgb(0x888888))
+                    .text_color(rgb(theme::TEXT_MUTED))
                     .child(
                         "手机端手环 / gymbuddy 应用发现本机后，会把数据推送到这里；也可在下方对发现的设备点「拉取」。",
                     ),
@@ -621,7 +652,7 @@ impl RootView {
             .child(
                 div()
                     .text_size(px(12.))
-                    .text_color(rgb(0x888888))
+                    .text_color(rgb(theme::TEXT_MUTED))
                     .child(
                         "提示：首次使用若发现不了设备，请确认手机与本机在同一 WiFi，并在 Windows 防火墙放行本程序的入站连接。",
                     ),
@@ -643,31 +674,31 @@ impl RootView {
                         .items_center()
                         .gap(px(10.))
                         .p(px(8.))
-                        .bg(white())
+                        .bg(rgb(theme::CARD))
                         .rounded(px(6.))
                         .border_1()
-                        .border_color(rgb(0xe2e4e8))
+                        .border_color(rgb(theme::BORDER))
                         .child(div().w(px(140.)).text_size(px(14.)).child(p.alias.clone()))
                         .child(
                             div()
                                 .w(px(150.))
                                 .text_size(px(13.))
-                                .text_color(rgb(0x555555))
+                                .text_color(rgb(theme::TEXT_MUTED))
                                 .child(format!("{}:{}", p.ip, p.port)),
                         )
                         .child(
                             div()
                                 .w(px(70.))
                                 .text_size(px(12.))
-                                .text_color(rgb(0x888888))
+                                .text_color(rgb(theme::TEXT_MUTED))
                                 .child(p.device_type.clone()),
                         )
                         .child(
                             div()
                                 .cursor_pointer()
                                 .id(SharedString::from(format!("pull-{}", p.fingerprint)))
-                                .bg(rgb(0x2f6fed))
-                                .text_color(white())
+                                .bg(rgb(theme::ACCENT))
+                                .text_color(rgb(theme::BUTTON_TEXT))
                                 .rounded(px(4.))
                                 .px(px(12.))
                                 .py(px(4.))
@@ -689,10 +720,10 @@ impl RootView {
     // ---- 日志 ----
     fn render_log(&self, m: &AppModel) -> impl gpui::IntoElement {
         let color_for = |lvl: &str| match lvl {
-            "ok" => rgb(0x1a7f37),
-            "warn" => rgb(0xd9730a),
-            "error" => rgb(0xb42318),
-            _ => rgb(0x555555),
+            "ok" => rgb(theme::GREEN),
+            "warn" => rgb(theme::ORANGE),
+            "error" => rgb(theme::RED),
+            _ => rgb(theme::TEXT_MUTED),
         };
         div()
             .flex()
@@ -705,9 +736,9 @@ impl RootView {
                     .flex_row()
                     .gap(px(10.))
                     .text_size(px(12.))
-                    .child(div().w(px(90.)).text_color(rgb(0x999999)).child(e.at.clone()))
+                    .child(div().w(px(90.)).text_color(rgb(theme::TEXT_DIM)).child(e.at.clone()))
                     .child(div().w(px(48.)).text_color(color_for(&e.level)).child(e.level.clone()))
-                    .child(div().flex_1().text_color(rgb(0x333333)).child(e.msg.clone()))
+                    .child(div().flex_1().text_color(rgb(theme::TEXT)).child(e.msg.clone()))
             }))
     }
 }
@@ -724,12 +755,12 @@ fn stat_card(label: &str, value: f32, color: Rgba) -> impl gpui::IntoElement {
         .flex_col()
         .p(px(14.))
         .w(px(120.))
-        .bg(white())
+        .bg(rgb(theme::CARD))
         .rounded(px(8.))
         .border_1()
-        .border_color(rgb(0xe2e4e8))
+        .border_color(rgb(theme::BORDER))
         .child(div().text_size(px(26.)).font_weight(FontWeight::BOLD).text_color(color).child(text))
-        .child(div().text_size(px(12.)).text_color(rgb(0x888888)).child(label.to_string()))
+        .child(div().text_size(px(12.)).text_color(rgb(theme::TEXT_MUTED)).child(label.to_string()))
 }
 
 /// 带标题的图表面板。
@@ -739,10 +770,10 @@ fn section(title: &str, chart: impl gpui::IntoElement) -> impl gpui::IntoElement
         .flex_col()
         .gap(px(8.))
         .p(px(14.))
-        .bg(white())
+        .bg(rgb(theme::CARD))
         .rounded(px(8.))
         .border_1()
-        .border_color(rgb(0xe2e4e8))
+        .border_color(rgb(theme::BORDER))
         .child(div().text_size(px(15.)).font_weight(FontWeight::BOLD).child(title.to_string()))
         .child(chart)
 }
@@ -769,11 +800,11 @@ fn bars(items: &[(String, f32)], color: u32) -> impl gpui::IntoElement {
                     div()
                         .w(px(78.))
                         .text_size(px(11.))
-                        .text_color(rgb(0x666666))
+                        .text_color(rgb(theme::TEXT_MUTED))
                         .child(label.clone()),
                 )
                 .child(div().h(px(14.)).w(px(if w > 200.0 { 200.0 } else { w })).bg(rgb(color)).rounded(px(2.)))
-                .child(div().text_size(px(11.)).text_color(rgb(0x444444)).child(format!("{v:.0}")))
+                .child(div().text_size(px(11.)).text_color(rgb(theme::TEXT_MUTED)).child(format!("{v:.0}")))
         }))
 }
 

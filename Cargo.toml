@@ -1,6 +1,6 @@
 [package]
 name = "health-motion"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "健康运动 - 桌面中转站：把手机上手环应用与 gymbuddy 的数据拉取到电脑"
 default-run = "health-motion"
@@ -20,5 +20,13 @@ tiny_http = "0.12"
 ureq = "2"
 socket2 = "0.5"
 
+[build-dependencies]
+winresource = { version = "0.1", default-features = false }
+
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_UI_WindowsAndMessaging",
+] }

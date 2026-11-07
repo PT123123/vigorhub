@@ -10,9 +10,11 @@ use gpui::{
     Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine,
     SharedString, Style, TextRun, UnderlineStyle, Window, div, fill, hsla, px, relative, rgb, rgba,
-    size, white, point,
+    size, point,
 };
 use gpui::prelude::*;
+
+use crate::ui::theme;
 
 actions!(
     text_input,
@@ -451,9 +453,10 @@ impl Element for TextElement {
         let style = window.text_style();
 
         let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), hsla(0., 0., 0., 0.35))
+            (input.placeholder.clone(), hsla(0., 0., 0.68, 0.55))
         } else {
-            (content, style.color)
+            // GPUI 的 TextRun.color 要 Hsla；theme 常量是 0xRRGGBB，转成 Rgba 再进 Hsla。
+            (content, rgb(theme::TEXT).into())
         };
 
         let run = TextRun {
@@ -505,7 +508,7 @@ impl Element for TextElement {
                         point(bounds.left() + cursor_pos, bounds.top()),
                         size(px(2.), bounds.bottom() - bounds.top()),
                     ),
-                    rgb(0x2f6fed),
+                    rgb(theme::ACCENT),
                 )),
             )
         } else {
@@ -521,7 +524,7 @@ impl Element for TextElement {
                             bounds.bottom(),
                         ),
                     ),
-                    rgba(0x2f6fed30),
+                    rgba(0x4f8cff55),
                 )),
                 None,
             )
@@ -599,9 +602,9 @@ impl Render for TextInput {
                     .h(px(30.))
                     .w_full()
                     .p(px(4.))
-                    .bg(white())
+                    .bg(rgb(theme::INPUT))
                     .border_1()
-                    .border_color(rgb(0xcccccc))
+                    .border_color(rgb(theme::BORDER))
                     .rounded(px(4.))
                     .child(TextElement {
                         input: cx.entity(),

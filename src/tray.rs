@@ -83,27 +83,12 @@ pub fn remove_tray() {
     MenuEvent::set_event_handler(None::<fn(MenuEvent)>);
 }
 
-/// 用代码生成一张 32x32 的圆形蓝色图标，避免依赖外部资源文件。
+/// 托盘图标与 exe 图标用同一套图案：深色圆角方块 + 明亮心电波形。
+/// 像素由 `tools/make_icon.py` 预先生成为 32x32 原始 RGBA，构建期直接编进二进制，
+/// 运行时不依赖外部文件，也不用在 Rust 里把图形再画一遍。
 fn make_icon() -> anyhow::Result<Icon> {
-    let size: u32 = 32;
-    let mut rgba = vec![0u8; (size * size * 4) as usize];
-    let cx = (size - 1) as f32 / 2.0;
-    let cy = (size - 1) as f32 / 2.0;
-    let r = 14.0;
-    for y in 0..size {
-        for x in 0..size {
-            let dx = x as f32 - cx;
-            let dy = y as f32 - cy;
-            let i = ((y * size + x) * 4) as usize;
-            if (dx * dx + dy * dy) <= r * r {
-                rgba[i] = 47; // #2f6fed
-                rgba[i + 1] = 111;
-                rgba[i + 2] = 237;
-                rgba[i + 3] = 255;
-            } else {
-                rgba[i + 3] = 0; // 透明
-            }
-        }
-    }
-    Ok(Icon::from_rgba(rgba, size, size)?)
+    const SIZE: u32 = 32;
+    const RGBA: &[u8] = include_bytes!("../assets/tray.rgba");
+    debug_assert_eq!(RGBA.len(), (SIZE * SIZE * 4) as usize);
+    Ok(Icon::from_rgba(RGBA.to_vec(), SIZE, SIZE)?)
 }

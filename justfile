@@ -7,7 +7,12 @@ set shell := ["sh", "-c"]
 default:
     @just --list
 
-# 构建（debug）
+# 产物：assets/app.ico（内嵌进 exe）、assets/tray.rgba（托盘）、assets/icon-256.png（预览）。
+# 重新生成应用图标（改了 tools/make_icon.py 后跑；发布链路会自动调用）。
+icon:
+    python tools/make_icon.py
+
+# 构建（debug）。ico 已随仓库提交，日常开发不必每次重新生成。
 build:
     cargo build
 
@@ -23,15 +28,25 @@ clean:
 test:
     cargo test
 
-# 发布构建（优化，产物在 target/release）
-release:
+# 先刷新图标：exe 里的图标是构建期静态资源，改了绘制脚本却用旧 ico 会永远显示旧图案。
+# 发布构建（优化，产物在 target/release）。
+release: icon
     cargo build --release
 
-# 部署到 C 盘的 workshop 文件夹。
-# 注意：写入 C:\ 根目录通常需要管理员权限——请以「管理员身份」运行 just，否则 cp 会失败。
-deploy-workshop:
+# 推进 Cargo.toml 的 patch 版本号（deploy-workshop 会在构建前调用）。
+bump-version:
+    python tools/deploy_workshop.py --bump-only
+
+# 与其他 Windows 应用（slidetrace / aura / flowtary / taskinformer）同一套约定：
+# bump 必须在 cargo build 之前 —— 否则目录名是 0.1.1、里面的 exe 还带着 0.1.0 的号
+# （版本号是编译期常量，winresource 会写进 PE 版本资源）。
+# --no-bump 阶段会核对 exe 内嵌 FileVersion 与目录名是否一致，不一致就报错。
+# 发布构建并部署到 C:\workshop\health-motion-<版本>（每次 PATCH +1）。
+deploy-workshop: icon bump-version
     cargo build --release
-    mkdir -p /c/workshop
-    cp -f target/release/health-motion.exe /c/workshop/health-motion.exe
-    @echo "已部署到 C:\\workshop\\health-motion.exe"
-    @echo "提示：开机自启用的就是这个路径的 exe（由应用内「开机自启」开关写入注册表）。"
+    python tools/deploy_workshop.py --no-bump
+
+# 启动最近一次部署到 workshop 的构建（不重新构建）。
+# 直接从版本化目录启动，避免误跑 target/release 里的开发产物。
+run-workshop:
+    @python tools/deploy_workshop.py --run-latest
