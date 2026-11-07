@@ -68,12 +68,33 @@ pub struct LogEntry {
     pub msg: String,
 }
 
+/// 局域网中发现的设备（手机端手环 / gymbuddy 应用）。
+/// 属于运行时状态，不随 state.json 持久化（IP 会变）。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Peer {
+    pub alias: String,
+    pub fingerprint: String,
+    pub device_type: String, // "phone" 等
+    pub ip: String,
+    pub port: u16,
+    pub last_seen: i64, // 最近发现时间（Unix 秒）
+}
+
 /// 应用全局状态（GPUI Model）。UI 读取它来渲染，后台同步线程更新它。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AppModel {
     // ---- 配置 ----
     pub phone_ip: String,        // 手机 WiFi 调试地址，如 192.0.2.20
     pub adb_path: String,        // 检测到的 adb 可执行文件路径
+    #[serde(default)]
+    pub auto_start: bool,        // 是否开机自启（写入 Windows 注册表 Run 键）
+    // ---- 局域网同步（LAN，参考 LocalSend 发现 + Quire 伴随服务器）----
+    #[serde(default)]
+    pub lan_enabled: bool,       // 桌面 HTTP 服务是否运行中
+    #[serde(default)]
+    pub lan_port: u16,           // 桌面 HTTP 服务端口（手环 app 推送目标）
+    #[serde(skip)]
+    pub peers: Vec<Peer>,        // 局域网内发现到的设备（运行时状态，不持久化）
     // ---- 连接 / 同步状态 ----
     pub connected: bool,
     pub last_sync_at: Option<String>,
@@ -97,6 +118,10 @@ impl AppModel {
         AppModel {
             phone_ip: String::new(),
             adb_path: String::new(),
+            auto_start: false,
+            lan_enabled: false,
+            lan_port: crate::lan::DEFAULT_HTTP_PORT,
+            peers: Vec::new(),
             connected: false,
             last_sync_at: None,
             status: "未连接".to_string(),

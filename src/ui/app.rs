@@ -15,6 +15,7 @@ enum Tab {
     Overview,
     Training,
     Band,
+    Lan,
     Log,
 }
 
@@ -55,13 +56,18 @@ impl RootView {
         self.active_tab = Tab::Band;
         cx.notify();
     }
+    fn show_lan(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.active_tab = Tab::Lan;
+        cx.notify();
+    }
     fn show_log(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.active_tab = Tab::Log;
         cx.notify();
     }
 
     // ---- 同步 ----
-    fn sync(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+    /// 执行一次同步（可被 UI 按钮与系统托盘菜单共同调用，不依赖 ClickEvent/Window）。
+    pub fn trigger_sync(&mut self, cx: &mut Context<Self>) {
         let model = self.model.clone();
         let ip = self.ip_input.read(cx).content().clone();
         let ip = ip.trim().to_string();
@@ -105,6 +111,76 @@ impl RootView {
             });
         })
         .detach();
+    }
+
+    /// UI 同步按钮：仅做事件转发。
+    fn sync(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.trigger_sync(cx);
+    }
+
+    /// 切换开机自启：写入 / 删除注册表 Run 键，并持久化状态。
+    fn toggle_autostart(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let model = self.model.clone();
+        model.update(cx, |m, cx| {
+            let new_state = !m.auto_start;
+            let res = if new_state {
+                crate::autostart::enable()
+            } else {
+                crate::autostart::disable()
+            };
+            match res {
+                Ok(_) => {
+                    m.auto_start = new_state;
+                    m.log("ok", format!("开机自启已{}", if new_state { "开启" } else { "关闭" }));
+                }
+                Err(e) => {
+                    m.log("error", format!("开机自启设置失败：{e}"));
+                }
+            }
+            let _ = store::save(m);
+            cx.notify();
+        });
+    }
+
+    /// 启动 / 停止局域网伴随服务器。
+    fn toggle_lan_server(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let (enabled, port) = {
+            let m = self.model.read(cx);
+            (m.lan_enabled, m.lan_port)
+        };
+        if enabled {
+            crate::lan::stop_server();
+            self.model.update(cx, |m, cx| {
+                m.lan_enabled = false;
+                m.log("info", "已停止局域网服务");
+                let _ = store::save(m);
+                cx.notify();
+            });
+        } else {
+            match crate::lan::start_server(port) {
+                Ok(_) => {
+                    self.model.update(cx, |m, cx| {
+                        m.log("info", format!("正在启动局域网服务 :{port}"));
+                        cx.notify();
+                    });
+                }
+                Err(e) => {
+                    self.model.update(cx, |m, cx| {
+                        m.log("error", format!("启动局域网服务失败：{e}"));
+                        cx.notify();
+                    });
+                }
+            }
+        }
+    }
+
+    /// 向某个已发现设备发起拉取（后台线程，结果经 LAN 事件回传并自动合并）。
+    fn pull_peer(&mut self, ip: String, port: u16, cx: &mut Context<Self>) {
+        self.model.update(cx, |m, cx| {
+            m.log("info", format!("正在从 {ip}:{port} 拉取数据"));
+            cx.notify();
+        });
+        crate::lan::request_pull(ip, port);
     }
 }
 
@@ -150,6 +226,7 @@ impl Render for RootView {
                     .children(self.tab_button("概览", self.active_tab == Tab::Overview, cx.listener(Self::show_overview)))
                     .children(self.tab_button("训练", self.active_tab == Tab::Training, cx.listener(Self::show_training)))
                     .children(self.tab_button("手环", self.active_tab == Tab::Band, cx.listener(Self::show_band)))
+                    .children(self.tab_button("局域网", self.active_tab == Tab::Lan, cx.listener(Self::show_lan)))
                     .children(self.tab_button("日志", self.active_tab == Tab::Log, cx.listener(Self::show_log))),
             )
             // ===== 主区域 =====
@@ -191,7 +268,8 @@ impl Render for RootView {
                                         "最近同步：{}",
                                         model.last_sync_at.clone().unwrap_or_else(|| "无".into())
                                     )),
-                            ),
+                            )
+                            .child(self.autostart_button(cx)),
                     )
                     // 内容
                     .child(
@@ -210,6 +288,9 @@ impl Render for RootView {
                             })
                             .when(self.active_tab == Tab::Band, |d| {
                                 d.child(self.render_band(&model))
+                            })
+                            .when(self.active_tab == Tab::Lan, |d| {
+                                d.child(self.render_lan(&model, cx))
                             })
                             .when(self.active_tab == Tab::Log, |d| {
                                 d.child(self.render_log(&model))
@@ -258,6 +339,27 @@ impl RootView {
             .cursor_pointer()
             .on_click(cx.listener(Self::sync))
             .child("连接并同步")
+    }
+
+    /// 开机自启开关：绿色=已开启，灰色=未开启，点击切换并写注册表。
+    fn autostart_button(&self, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        let enabled = self.model.read(cx).auto_start;
+        let label = if enabled { "开机自启：开" } else { "开机自启：关" };
+        let bg = if enabled { rgb(0x1a7f37) } else { rgb(0x6b7280) };
+        div()
+            .id("autostart-button")
+            .p(px(8.))
+            .px(px(14.))
+            .h(px(34.))
+            .bg(bg)
+            .rounded(px(6.))
+            .text_color(white())
+            .text_size(px(13.))
+            .font_weight(FontWeight::BOLD)
+            .cursor_pointer()
+            .on_click(cx.listener(Self::toggle_autostart))
+            .hover(|s| s.bg(if enabled { rgb(0x15632b) } else { rgb(0x4b5563) }))
+            .child(label)
     }
 
     // ---- 概览 ----
@@ -451,6 +553,137 @@ impl RootView {
             .map(|(h, (sum, n))| (format!("{h:02}时"), sum / *n as f32))
             .collect();
         section("全天平均心率（按小时）", bars(&rows, 0xd9730a))
+    }
+
+    // ---- 局域网 ----
+    fn render_lan(&self, m: &AppModel, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        let enabled = m.lan_enabled;
+        let port = m.lan_port;
+        let status_text = if enabled {
+            format!("服务运行中：监听 :{port}（手机端可主动推送）")
+        } else {
+            "服务未启动".to_string()
+        };
+        let status_color = if enabled {
+            rgb(0x1a7f37)
+        } else {
+            rgb(0xb42318)
+        };
+        let toggle_label = if enabled { "停止服务" } else { "启动服务" };
+        let toggle_bg = if enabled { rgb(0xb42318) } else { rgb(0x1a7f37) };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .text_size(px(20.))
+                    .font_weight(FontWeight::BOLD)
+                    .child("局域网同步"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .text_color(status_color)
+                            .child(status_text),
+                    )
+                    .child(
+                        div()
+                            .id("lan-toggle")
+                            .p(px(8.))
+                            .px(px(16.))
+                            .h(px(34.))
+                            .bg(toggle_bg)
+                            .rounded(px(6.))
+                            .text_color(white())
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::BOLD)
+                        .cursor_pointer()
+                        .on_click(cx.listener(Self::toggle_lan_server))
+                        .child(toggle_label),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(0x888888))
+                    .child(
+                        "手机端手环 / gymbuddy 应用发现本机后，会把数据推送到这里；也可在下方对发现的设备点「拉取」。",
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(0x888888))
+                    .child(
+                        "提示：首次使用若发现不了设备，请确认手机与本机在同一 WiFi，并在 Windows 防火墙放行本程序的入站连接。",
+                    ),
+            )
+            // 已发现设备
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .font_weight(FontWeight::BOLD)
+                    .child(format!("已发现设备（{}）", m.peers.len())),
+            )
+            .children(
+                m.peers.iter().map(|p| {
+                    let ip = p.ip.clone();
+                    let port = p.port;
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.))
+                        .p(px(8.))
+                        .bg(white())
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgb(0xe2e4e8))
+                        .child(div().w(px(140.)).text_size(px(14.)).child(p.alias.clone()))
+                        .child(
+                            div()
+                                .w(px(150.))
+                                .text_size(px(13.))
+                                .text_color(rgb(0x555555))
+                                .child(format!("{}:{}", p.ip, p.port)),
+                        )
+                        .child(
+                            div()
+                                .w(px(70.))
+                                .text_size(px(12.))
+                                .text_color(rgb(0x888888))
+                                .child(p.device_type.clone()),
+                        )
+                        .child(
+                            div()
+                                .cursor_pointer()
+                                .id(SharedString::from(format!("pull-{}", p.fingerprint)))
+                                .bg(rgb(0x2f6fed))
+                                .text_color(white())
+                                .rounded(px(4.))
+                                .px(px(12.))
+                                .py(px(4.))
+                                .text_size(px(13.))
+                                .on_click(
+                                    cx.listener(move |view: &mut RootView,
+                                                      _: &ClickEvent,
+                                                      _: &mut Window,
+                                                      cx: &mut Context<Self>| {
+                                        view.pull_peer(ip.clone(), port, cx);
+                                    }),
+                                )
+                                .child("拉取"),
+                        )
+                }),
+            )
     }
 
     // ---- 日志 ----
