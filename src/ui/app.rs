@@ -161,7 +161,10 @@ impl RootView {
             match crate::lan::start_server(port) {
                 Ok(_) => {
                     self.model.update(cx, |m, cx| {
-                        m.log("info", format!("正在启动局域网服务 :{port}"));
+                        m.log(
+                            "info",
+                            format!("正在启动局域网服务（首选 :{port}，被占用时自动改用空闲端口）"),
+                        );
                         cx.notify();
                     });
                 }
@@ -667,7 +670,7 @@ impl RootView {
         let enabled = m.lan_enabled;
         let port = m.lan_port;
         let status_text = if enabled {
-            format!("服务运行中：监听 :{port}（手机端可主动推送）")
+            format!("服务运行中：监听 :{port}（手机端可主动推送；端口被占用时会自动顺延）")
         } else {
             "服务未启动".to_string()
         };
