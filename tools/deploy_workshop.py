@@ -218,6 +218,8 @@ def run_latest():
 
     按版本数值排序而不是目录名字典序，否则 0.1.10 会排在 0.1.9 前面。
     用 DETACHED_PROCESS 让 GUI 进程脱离 shell，避免 just 一直等着不返回。
+    旧版本实例不用在这里关：新进程启动时的 src/instance.rs 会投递 WM_CLOSE
+    请求它走正常退出链路并等待完成。
     """
     if not os.path.isdir(WORKSHOP):
         raise SystemExit(f"{WORKSHOP} 不存在 —— 请先执行 just deploy-workshop")
@@ -284,8 +286,8 @@ def main() -> None:
 
     pids = running_instances()
     if pids:
-        print(f"[warn] 检测到正在运行的 {EXE_NAME}（pid: {', '.join(map(str, pids))}）。"
-              f"它跑的是旧目录那份；如需切到新版，请先从托盘退出再启动。")
+        print(f"[info] 检测到正在运行的 {EXE_NAME}（pid: {', '.join(map(str, pids))}）。"
+              f"它跑的是旧目录那份；新版启动时会自动请求旧实例优雅退出，无需先从托盘退出。")
 
     target = os.path.join(WORKSHOP, f"{APP_NAME}-{version}")
     os.makedirs(target, exist_ok=True)

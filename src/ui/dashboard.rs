@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use gpui::{div, px, rgb, Div, FontWeight};
+use gpui::{div, px, rgb, Div};
 use gpui::prelude::*;
 
 use crate::model::{
@@ -17,6 +17,7 @@ use crate::ui::charts::{
     bars, empty_hint, heat_level, heatmap, legend, line_chart, section, stacked_bar, stat_card,
     stat_card_text, HeatColumn, LineSeries,
 };
+use crate::ui::components as c;
 use crate::ui::theme;
 
 /// 五种数据视图。
@@ -223,28 +224,33 @@ pub fn render(m: &AppModel, view: DashboardView, range: Range) -> Div {
     }
 }
 
+/// 视图说明条：页面大标题由 app.rs 统一给出，这里只留一行紧凑的上下文。
 fn view_title(view: DashboardView, range: Range) -> Div {
     div()
         .flex()
         .flex_row()
         .items_center()
+        .flex_wrap()
         .gap(px(10.))
+        .child(c::pill(
+            format!("{} 视图", view.label()),
+            theme::ACCENT,
+            true,
+        ))
         .child(
             div()
-                .text_size(px(20.))
-                .font_weight(FontWeight::BOLD)
-                .child(format!("数据图表 · {}", view.label())),
-        )
-        .child(
-            div()
-                .text_size(px(12.))
+                .text_size(px(11.))
                 .text_color(rgb(theme::TEXT_MUTED))
-                .child(format!("范围：{}（{} 个自然日）", range.label(), range.days())),
+                .child(format!(
+                    "{} · {} 个自然日 · 所有数据仅存本机",
+                    range.label(),
+                    range.days()
+                )),
         )
 }
 
 fn kpi_row(cards: Vec<Div>) -> Div {
-    div().flex().flex_row().flex_wrap().gap(px(12.)).children(cards)
+    div().flex().flex_row().flex_wrap().gap(px(14.)).children(cards)
 }
 
 fn render_summary(m: &AppModel, range: Range) -> Div {
@@ -321,7 +327,7 @@ fn sleep_stage_panel(m: &AppModel) -> Div {
         &[
             ("深睡".into(), deep, theme::PURPLE),
             ("浅睡".into(), light, theme::ACCENT),
-            ("REM".into(), rem, theme::GREEN),
+            ("REM".into(), rem, theme::MINT),
             ("清醒".into(), awake, theme::ORANGE),
         ],
         1,
@@ -388,7 +394,7 @@ fn render_distribution(m: &AppModel) -> Div {
             &[
                 ("深睡".into(), deep, theme::PURPLE),
                 ("浅睡".into(), light, theme::ACCENT),
-                ("REM".into(), rem, theme::GREEN),
+                ("REM".into(), rem, theme::MINT),
                 ("清醒".into(), awake, theme::ORANGE),
             ],
             1,
@@ -484,24 +490,20 @@ fn render_calendar(m: &AppModel, range: Range) -> Div {
         .flex_col()
         .gap(px(16.))
         .child(view_title(DashboardView::Calendar, range))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .gap(px(12.))
-                .child(stat_card("有训练的天", train_active as f32, rgb(theme::ACCENT)))
-                .child(stat_card("有睡眠记录的天", sleep_active as f32, rgb(theme::GREEN)))
-                .child(stat_card_text(
-                    "单日最多训练",
-                    format!("{train_max:.0} 次"),
-                    rgb(theme::ACCENT),
-                ))
-                .child(stat_card_text(
-                    "最长一晚",
-                    format!("{sleep_max:.1} 小时"),
-                    rgb(theme::GREEN),
-                )),
-        )
+        .child(kpi_row(vec![
+            stat_card("有训练的天", train_active as f32, rgb(theme::ACCENT)),
+            stat_card("有睡眠记录的天", sleep_active as f32, rgb(theme::GREEN)),
+            stat_card_text(
+                "单日最多训练",
+                format!("{train_max:.0} 次"),
+                rgb(theme::ACCENT),
+            ),
+            stat_card_text(
+                "最长一晚",
+                format!("{sleep_max:.1} 小时"),
+                rgb(theme::GREEN),
+            ),
+        ]))
         .child(section(
             "训练日历（每列一周，颜色越亮当天训练越多）",
             heatmap(&heat_columns(&days, |d| d.train_count, train_max), theme::ACCENT),
@@ -517,23 +519,43 @@ fn stamp(ms: i64) -> String {
     format!("{mo:02}-{d:02} {h:02}:{min:02}")
 }
 
+/// 明细表：统一表头 + 圆角内凹行，不再每行一个硬边框。
+const H_SLEEP: &[(f32, &str)] = &[
+    (86., "起床日"),
+    (92., "时长"),
+    (190., "起止时刻"),
+    (180., "睡眠阶段"),
+    (60., "评分"),
+];
+const H_TRAIN: &[(f32, &str)] = &[
+    (96., "日期"),
+    (150., "动作"),
+    (110., "部位"),
+    (130., "组数 / 重量"),
+    (200., "备注"),
+];
+const H_MEASURE: &[(f32, &str)] = &[
+    (120., "测量时刻"),
+    (100., "心率"),
+    (100., "耗时"),
+    (110., "来源"),
+];
+
 fn detail_row(cols: Vec<(f32, String)>) -> Div {
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(8.))
-        .p(px(8.))
-        .bg(rgb(theme::CARD))
-        .rounded(px(6.))
-        .border_1()
-        .border_color(rgb(theme::BORDER))
-        .children(cols.into_iter().map(|(w, text)| {
-            div()
-                .w(px(w))
-                .text_size(px(12.))
-                .child(text)
-        }))
+    c::table_row(cols, None)
+}
+
+fn detail_table(rows: Vec<Div>, hint: &str, header: &[(f32, &str)]) -> Div {
+    if rows.is_empty() {
+        empty_hint(hint)
+    } else {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(c::table_header(header))
+            .child(c::table_body(rows))
+    }
 }
 
 fn render_details(m: &AppModel, range: Range) -> Div {
@@ -599,30 +621,22 @@ fn render_details(m: &AppModel, range: Range) -> Div {
         })
         .collect();
 
-    let or_empty = |rows: Vec<Div>, hint: &str| -> Div {
-        if rows.is_empty() {
-            empty_hint(hint)
-        } else {
-            div().flex().flex_col().gap(px(4.)).children(rows)
-        }
-    };
-
     div()
         .flex()
         .flex_col()
         .gap(px(16.))
         .child(view_title(DashboardView::Details, range))
         .child(section(
-            "每晚睡眠（时长用小时，起止时刻含日期）",
-            or_empty(sleep_rows, "还没有睡眠记录"),
+            "每晚睡眠 · 时长 / 起止时刻 / 阶段",
+            detail_table(sleep_rows, "还没有睡眠记录", H_SLEEP),
         ))
         .child(section(
             &format!("训练记录（{earliest} 起，最多 40 条）"),
-            or_empty(record_rows, "这个范围内还没有训练记录"),
+            detail_table(record_rows, "这个范围内还没有训练记录", H_TRAIN),
         ))
         .child(section(
             "心率测量记录（最近 20 条）",
-            or_empty(measure_rows, "还没有心率测量记录"),
+            detail_table(measure_rows, "还没有心率测量记录", H_MEASURE),
         ))
 }
 

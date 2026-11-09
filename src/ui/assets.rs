@@ -13,6 +13,7 @@ impl AssetSource for Assets {
     fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
         let bytes: Option<&'static [u8]> = match path {
             "icons/logo.svg" => Some(&include_bytes!("../../assets/icons/logo.svg")[..]),
+            "icons/sync.svg" => Some(&include_bytes!("../../assets/icons/sync.svg")[..]),
             "icons/overview.svg" => Some(&include_bytes!("../../assets/icons/overview.svg")[..]),
             "icons/chart.svg" => Some(&include_bytes!("../../assets/icons/chart.svg")[..]),
             "icons/training.svg" => Some(&include_bytes!("../../assets/icons/training.svg")[..]),

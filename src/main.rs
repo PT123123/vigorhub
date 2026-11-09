@@ -9,6 +9,7 @@ mod aw;
 #[cfg(target_os = "windows")]
 mod dark_titlebar;
 mod datastore;
+mod instance;
 mod lan;
 mod model;
 mod sources;
@@ -28,8 +29,21 @@ use crate::ui::text_input::bind_keys;
 use crate::model::AppModel;
 
 fn main() {
+    // 版本化部署每次换目录，旧 exe 从不被覆盖。先请仍在运行的旧实例走正常退出
+    // 链路（释放托盘 / 端口 / 后台线程 / state.json），再读状态、开窗口，避免
+    // 「跑了新版却还是旧界面」和两个实例抢同一份资源。
+    let retired = crate::instance::retire_legacy_instances();
+
     // 读回上次落盘的数据（重置连接状态，启动时尚未连上手机）
     let mut model = store::load();
+    if !retired.is_empty() {
+        let pids = retired
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        model.log("ok", format!("旧版本实例已优雅退出（pid: {pids}）"));
+    }
     model.connected = false;
     model.status = "未连接".to_string();
     model.adb_path = String::new();
@@ -75,7 +89,7 @@ fn main() {
             })
             .detach();
 
-            let bounds = Bounds::centered(None, size(px(1024.0), px(700.0)), cx);
+            let bounds = Bounds::centered(None, size(px(1200.0), px(800.0)), cx);
             let mut root_entity: Option<Entity<RootView>> = None;
             let mut model_entity: Option<Entity<AppModel>> = None;
             let _ = cx.open_window(
