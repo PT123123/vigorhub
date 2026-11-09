@@ -1,0 +1,236 @@
+# 变更记录
+
+只记影响行为或结论的改动。真机验证的一手数字在 [VERIFICATION.md](VERIFICATION.md)，
+未修的问题在 [KNOWN-ISSUES.md](KNOWN-ISSUES.md)。
+
+## 2026-11-09
+
+### 验证：同步稳态复查与冷启动速度基准（18:41）
+
+只读复查，不改代码、不重启窗口、不点手机 UI、不写 `state.json`。
+当前只有「手环管家」一个 LAN 源（gymbuddy 自本地 18:03 起停止宣告），
+数据条数与第四轮逐项相同；持久日志 193 次 `pull:192.168.x.x` + 7 次 push
+全 ok、0 warn / 0 error，稳态节拍 57–61 秒。`adb devices` 里连上的
+`***REMOVED***` 与 `***REMOVED***` 都不在组播宣告里，不影响 LAN 发现——
+LAN 只认组播，`connected=false` 描述的只是 ADB 补充链路。
+
+冷启动速度实测（独立脚本复刻启动路径，4 轮）：等首条宣告 0.51–1.17 秒、
+全量快照 0.59–1.18 秒，**协议层首次同步 1.41–2.31 秒（均值 1.80）**；加上 hub 内
+3 秒轮询，真实冷启动上界约 2–5 秒，与 OPPO 那轮真机「4 秒」吻合。
+组播宣告周期 2.05 秒、单次传输秒级，与 LocalSend 同量级，**链路不慢**；
+差别在后台 60 秒限频 + 3 秒轮询 + 离线重连不重置 `LAST_AUTO_PULL`，
+属设计取舍不是性能缺陷。由此新增两条未修问题：
+[KNOWN-ISSUES 第 14 条](KNOWN-ISSUES.md)（上线不立刻重拉，附两条可选优化，未获确认未动代码）、
+第 15 条（200 条环形缓冲冲掉启动记录）。
+一手数字、原始输出与复现脚本见
+[evidence/2026-11-09-sync-timing/](evidence/2026-11-09-sync-timing/)，
+过程见 [VERIFICATION.md 第五轮](VERIFICATION.md)。
+
+### 修复：手机 AW 首轮只读一页就推进游标，导致永久丢数据
+
+`src/aw.rs` 的 `EVENTS_LIMIT = 5000` 注释写的是「每个桶单次拉取的事件上限」，
+但 aw-server 的 `limit` 只截**最新的一页**。手机 `aw-watcher-android-test` 桶有 50688 条事件，
+近 30 天 11147 条，旧代码只读最新 5000 条却把游标推到 `events.iter().map(|e| e.id).max()`，
+页外事件以后永远满足 `ev.id <= cursor`，再也拉不回来。真机对账：
+
+| 项 | 手机真值 | hub 实得 | 差 |
+| --- | --- | --- | --- |
+| 行数 | 441 | 256 | 缺 185 |
+| 天数 | 28 | 23 | 缺 5 天 |
+| 秒数 | 258712 | 200318 | 缺 58394（16.2 小时） |
+
+改法：
+
+- 新增 `collect_pages` / `fetch_events_back_to` / `fetch_events_page`：按 `end`
+  **闭区间**往回翻页，翻到游标（增量）或回溯边界（首轮 30 天）为止。
+  `end` 的闭区间语义是实测的（aw-server-rust v0.14：传某条的 timestamp，那条自己也会回来）；
+- 同毫秒并列事件按 `id` 去重。实测手机桶有 532 个重复 timestamp（最多 3 条并列）：
+  用 `end - 1ms` 跳过会丢兄弟事件，不去重会把它们累加两次（`merge_usage` 是累加）；
+- 撞页数上限（40 页 / 20 万条）或翻不动时返回 `complete=false`，调用方出一条 warn，
+  点名来源、桶、读回条数——不静默当成同步完了；
+- AFK 桶用同一套翻页，否则更早的 AFK 段缺席会让那段窗口事件裁不掉、时长被高估。
+
+同时修掉「探测失败静默跳过」：手机没打开 ActivityWatch 时 5600 不监听
+（`startServerTask` 全仓只有 `MainActivity.kt:169` 一个调用点），以前设备直接不入列、
+日志里一个字都没有；现在 `phone_endpoint_result` 返回一条点名序列号、
+说明原因并让用户去打开 App 的 warn。
+
+新增 6 道纯函数/真机门（全量 **78 → 84 passed / 0 failed / 1 ignored**）：
+`paging_reads_every_event_back_to_the_cursor`、`first_pull_pages_back_to_the_lookback_boundary`、
+`same_millisecond_siblings_survive_the_inclusive_end_bound`、
+`page_cap_reports_incomplete_instead_of_silently_truncating`、
+`stalled_page_reports_incomplete_and_does_not_duplicate`、
+`events_url_keeps_submillisecond_precision_and_escapes_plus`。
+另加 `#[ignore]` 真机门 `real_device_paged_pull_covers_the_whole_lookback_window`：
+真代码打真手机，硬门是「分页读回的近 30 天事件数 == 服务器真值」，本轮 11147 / 11147 GREEN，
+单页 mutant 5000 RED。真机复拉 `pull_endpoint` 得 394 行 / 28 天 / 71.8 小时。
+
+control + 两个单行 mutant（`0..max_pages`→`0..1`；`if seen.insert`→`if true || …`）
+三臂结果：84/0 绿、79/5 红在预期 5 条、80/4 红（tie 用例报 `[4,5,5,6,7,7,8,8,9,10]` 双计）。
+**修好的代码没装机**，已丢的 185 行要装机后清游标 + 清该来源 usage 行再重拉才能回来
+（只清游标会双计）。详见
+[evidence/2026-11-09-all-apps/paging-gate.txt](evidence/2026-11-09-all-apps/paging-gate.txt)。
+
+### 验证：全 app 复测（含手机 ActivityWatch 首次跑通、gymbuddy 旧包名）
+
+小米 23054RA19C 上四个相关包全部过了一遍。新增覆盖：`dev.pt123123.awandroid`
+（手机 AW，链路跑通，同时暴露上面那个分页缺陷）、`com.gymbuddy`（vc149 旧包名，
+没有 lansync 代码，监听表里确实没有它的端口）。手环管家复验 51877 B / 46 晚 / 1195 条心率 / 1 条测量。
+gymbuddy 推送仍未验成，原因是「空库 + release + 非导出组件」三条一起堵死，不是链路；
+`am start` 非导出 Activity 被 MIUI 拒（uid 2000），照原文记在
+[KNOWN-ISSUES 第 2 条](KNOWN-ISSUES.md)。组播抓包确认三个设备都在正常宣告；
+启动时见过一次 `sendto EPERM`，干净冷启动 14 秒内 0 次，判为瞬态不记缺陷。
+详见 [evidence/2026-11-09-all-apps/](evidence/2026-11-09-all-apps/)。
+
+### 新增：ActivityWatch 主机作为局域网数据源被发现并拉取
+
+桌面端原来只把「非 desktop」的组播宣告当数据源，而 aw-qtui 只有推送半边
+（`POST /push`），没有伴随服务、没有组播、没有设备身份。结果是：AW 数据能不能过来，
+完全取决于 aw-qtui 里那个手填地址推没推成功；桌面端的「已发现设备」列表里看不到它，
+顶栏「立即同步」和后台 60 秒自动拉取也都绕过它。
+
+aw-qtui 那边补上了对称的另一半（`src/vigorhubpeer.h/.cpp`：`QTcpServer` 暴露
+`/info` + `/snapshot`，`QUdpSocket` 每 2 秒往 `224.0.0.167:53317` 宣告）。桌面端这边配套改了三处：
+
+- `DeviceInfo.device_type` 的取值注释从 `"desktop" | "phone"` 扩到 `"desktop" | "phone" | "aw"`。
+  **`aw` 不能写成 `desktop`**：`peer_from_announce` 会把 `desktop` 宣告整条丢掉，因为另一台
+  hub 的 `/snapshot` 明确回 `{"ok":false,"error":"snapshot not provided by desktop"}`，
+  互拉只会每 60 秒刷一条失败日志。`aw` 是真的提供快照的数据源，所以放行。
+- 发现过滤从 `run_discovery` 里的内联判断抽成纯函数 `peer_from_announce(text, src_ip)`，
+  这样「哪些宣告该收、哪些该丢」能被单测直接打，而不是只能靠真起组播线程撞。
+  排除条件没变（`desktop` + 自己的指纹），行为逐字节等价。
+- 设备列表那一列原来直接打印协议值（`phone` / `aw`），改成 `Peer::device_type_label()`
+  给人话：手机 / 电脑使用 / 健康运动；未知类型原样返回，以后加新种类至少看得见它自称什么。
+
+**同机传输的关键约束**：aw-qtui 常常就跑在本机，源 IP 也是 `127.0.0.1`，唯一能把它和 hub
+自己分开的是指纹。两边都用「主机名 + 用户名」FNV-1a 派生，所以命名空间前缀必须不同
+（hub `health-motion|`，aw-qtui `aw-qtui|`），否则 hub 会把本机 AW 当成自己的环回宣告丢掉，
+这条路直接断在发现阶段。契约由 `aw_fingerprint_namespace_differs_from_hub` 钉住，
+aw-qtui 那一半由它的 `tools/vigorhubpeer_selftest.cpp` 独立算一遍 hub 口径来钉。
+
+新增 8 道门（全量 **75 passed / 0 failed**）：
+
+- `aw_announce_is_discovered_as_pullable_peer` / `phone_announce_is_still_discovered`：数据源要收。
+- `desktop_announce_is_ignored_because_it_serves_no_snapshot` / `own_fingerprint_announce_is_ignored`
+  / `malformed_announce_is_ignored`：该丢的仍丢。
+- `aw_fingerprint_namespace_differs_from_hub`：同机同用户下两个指纹必须不相等。
+- `pull_once_ingests_aw_snapshot_from_companion`：真起 `tiny_http` 服务冒充 AW 伴随服务，
+  走真正的 `pull_once` 把快照拉回来，断言事件来源是 `pull:127.0.0.1`、使用聚合与游标都落进模型。
+  这条覆盖的正是「桌面端主动拉本机/局域网 ActivityWatch 数据」那条路。
+- `peer_device_type_label_is_human_readable_and_keeps_unknown_types`。
+
+顺带修了一个自己引入的测试隔离缺陷：新测试和已有的 `push_event_carries_peer_ip` 都要
+`set_sender` 换进程级全局 `LAN_TX`，并行跑时后者把前者的通道换掉，`try_recv` 拿到 `Closed`
+（第一次跑 74 passed / 1 failed）。两条测试现在共用 `SENDER_LOCK` 串行化。
+
+### 验证：aw-qtui 对等半边的门做完，并清掉我自己造成的数据污染
+
+aw-qtui 侧 `just peer-selftest` 现在 **48 条 PASS / fail=0 / skip=0**（真起 TCP 服务、
+真发真收组播，不是 mock），control + 两个 mutant 三臂 `GATE_PASS`：
+逐字节相同的源码副本仍绿；把 `listen(QHostAddress::Any, 0)` 改成 `LocalHost` 的一行 mutant
+红在 `listener is bound to Any` 与 `restart still binds Any`；把指纹种子改回 `health-motion|`
+的一行 mutant 红在 `fingerprint differs from hub namespace`。两个 mutant 都红在预期那一条上。
+
+三处夹具修正：
+
+- **进程内非回环探测降级成 `[INFO]` 诊断**。自测进程连本机自己的 WLAN IPv4 会 5 秒超时
+  （`state=0`），一度被当成「只绑了回环」的缺陷。决定性反证是运行中的真实 hub 自己的
+  持久日志里有 `已合并来自 pull:192.168.x.x`——它跨进程从同一个地址拉到了自测起的对端。
+  现在硬门改成 `peer.bindAddress() == QHostAddress::Any`（读 `listen()` 之后的真实 socket
+  状态，不受防火墙影响），并另配一个只绑 `LocalHost` 的 `QTcpServer` 当 control，
+  证明探测夹具本身是好的。
+- **组播按指纹认领**。`53317` 是共享组，hub 与 LocalSend 都往这里宣告。第一版夹具拿
+  「收到的第一个数据报」当自己的，量到的是别人的身份，5 条全红；改成按自己的指纹过滤、
+  外来报文只计数之后才绿（本轮 `own=1 foreign=2`）。
+- **真网络段改挂空 provider**。第一版在真起的服务上挂了假快照
+  （`day=20000` / `app="自测"` / 游标 `{"bucket":"b","last_id":3}`），宣告一发，
+  同机真实 hub 就发现并按 60 秒节拍真的来拉，把假游标并进了 `state.json`。
+  使用聚合没脏（`day=20000` 被 `prune_usage` 的 180 天裁剪挡掉，前后都是 121 行、
+  来源只有 `desktop`）。现在真网络各段一律用 `{"aw":{"app_usage":[],"cursors":[]}}`，
+  假数据的逐字节断言只留在不联网的纯函数 `routeRequest` 段。
+
+残留清理：hub 在跑时每 60 秒从内存重写盘，直接改盘会被覆盖，所以先备份、按 PID 停 165344、
+用精确锚点删掉那一个数组元素（断言锚点只命中 1 次、其余每个顶层字段 JSON 相等、
+游标条数正好少 1、回读与写入逐字节相等），再以 PID 170400 重启。重启后经过 4 轮以上
+真实归并，`b` 没有回来。另一条 `{"bucket":"probe","last_id":1}` 在 OPPO 那轮的
+baseline 与 final 里都存在，是本轮之前就有的，没动。
+
+构建产物身份从字节回读：`build/awqtui.exe`（2548224 字节 / 14:34:43）里
+`aw-qtui|`（UTF-16LE）在、`health-motion|` 不在，`/api/health-motion/v1/snapshot` 与
+`224.0.0.167`（UTF-8）都在。`build-verify/` 那份是 2026-09-23 的旧产物，
+`CMakeCache.txt` 记的源目录还是仓库搬家前的位置，构建会直接失败（**包装退出码仍报 0**），
+本轮没动它，改用当前路径的 `build/`。
+
+**两端都还没装机**，运行的仍是旧构建；装机要先点头，且 aw-qtui 版本号必须跟着 bump。
+详见 [evidence/2026-11-09-aw-peer/](evidence/2026-11-09-aw-peer/)。
+
+### 验证：小米 23054RA19C 上把手环上传跑通（MOCK 残留修复后复验，改动在 shouhuan 仓库）
+
+KNOWN-ISSUES 第 1 条修完之后在真机上复验。装的是同号 debug 构建（vc19 / 2.1.0 没动），
+本机构建产物与机内 `base.apk` 的 sha256 逐字符相等（`30dfeb49…808d`，23079509 字节）。
+
+- 这台机器存的本来就是 `lan`：冷启动前 239 字节 prefs 无版本键，启动后 267 字节、
+  `relay_schema_version=1`，其余每个键一个字节没动，也没有迁移日志（迁移只在原值是
+  `mock` 时才打）。所以这一格证明不了翻转本身。
+- 翻转另造一臂：拿这份**真实的** 239 字节只改 `relay_mode` 为 `mock`（240 字节，
+  写入后回读 sha256 相等），冷启动后 logcat 打出
+  `历史遗留的模拟中转已迁移为局域网中转（schema=1）`、伴随服务起在 `:38311`，
+  prefs 变 267 字节且与自然迁移后的那份 `cmp` 逐字节相同。**这是注入夹具，不是天然遗留设备。**
+- 一次性对照臂：`mock` + `schema=1`（268 字节）冷启动后 prefs 一个字节没动、无迁移日志、
+  无服务启动日志，桌面 curl 该端口 `http_code=000` / 退出码 7。随后原样写回，现场恢复。
+- 上传：手机每次冷启动自报端口都变（44103 → 38311 → 40497），桌面靠组播重新认端口，
+  三次换端口后都拉到了。手机 `/snapshot` 51877 字节，睡眠 46 / 心率 1195 / 测量 1
+  与桌面 `state.json` 逐项相等，06:35–06:50 共 14 次成功拉取条数一条没涨。
+
+JVM 门 `RelayMockToLanMigrationTest` 7 条走生产读取路径 `relayConfigFrom`；
+control 副本逐字节相同仍 7/0，一行 mutant 红在 3 条预期用例上 → `GATE_PASS`。
+
+没覆盖：App 级主动推送（全部成功记录都是 `pull:`，没有一条 `push:`）；
+蓝牙权限 `granted=false` 所以没有新采集；MIUI 后台冻结未测。
+详见 [evidence/2026-11-09-xiaomi/](evidence/2026-11-09-xiaomi/)。
+
+### 修复：push 日志带来源地址
+
+`src/lan.rs::handle_request` 原来把推送来源硬编成 `"push"`。本机 aw-qtui relay 也从
+127.0.0.1 推同一个端点，于是「手机上传」和「桌面 AW 上传」在日志里完全同形。
+本次 OPPO 实测就是靠 5 分钟节拍反推才把当天 6 条 push 分开的——这不该是排查手段。
+
+改成 `push_source(req.remote_addr())` → `push:<对端IP>`，与拉取侧已有的 `pull:<IP>` 对称；
+拿不到对端地址时回落成 `"push"`。日志文案随之变成 `已合并来自 push:192.168.x.x 的数据`。
+
+新增两道门：
+
+- `push_source_labels_peer_ip`：纯函数，手机 IP / 本机 relay IP / `None` 三种输入。
+- `push_event_carries_peer_ip`：起真 `tiny_http` 服务 + 真 TCP 客户端，走一遍
+  `handle_request`，断言通道里收到的 `SnapshotReceived.source` 带 IP。
+
+门做过 control + mutant 两臂：逐字节相同的副本 3 绿；只把 304 行改回 `source: "push".into()`，
+红的恰好是 `push_event_carries_peer_ip`（`left:"push" / right:"push:127.0.0.1"`），另两条仍绿。
+证据与收尾踩到的共享 `target` 坑都在
+[evidence/2026-11-09-oppo/mutant-gate.txt](evidence/2026-11-09-oppo/mutant-gate.txt)。
+
+全量测试 **67 passed / 0 failed**（`cargo clean -p health-motion` 后重编，
+产物 mtime `2026-11-09 12:59:27 +0800`、sha256 `aec8c7b9…68c6`）。
+
+### 文档：接入现状按实测改写
+
+- 新增 `docs/VERIFICATION.md`：OPPO PHZ110 上的验证矩阵、逐项条数对照、字段级回读、
+  手机→桌面重放、ColorOS 冻结两臂、LocalSend 同绑 53317 共存、复现命令与证据清单。
+- 新增 `docs/KNOWN-ISSUES.md`：9 条问题按「手机 App 侧 / 桌面端 / 环境限制 / 文档」分组，
+  每条带一手证据、根因与建议修法。主要阻塞项是手环 App 的 MOCK 模式跨升级残留（在 `shouhuan` 仓库）。
+- `README.md` 的「手机端接入现状」段落重写：原文写「两端都已按本契约接入」「默认 LAN 模式，
+  冷启动即启动」，实测证明这在存过 `"mock"` 的老设备上不成立；2026-11-07 小米那次验证
+  也不能替其他设备背书。同时把过期的单元测试数（27 行写 62、439 行写 52）统一改成 67。
+
+### 隐私：原始取证数据隔离
+
+`docs/evidence/**/raw/` 加进 `.gitignore`。完整健康快照、桌面 `state.json`、
+无障碍树原件都移到 `raw/`，只留本地；入库的是脱敏后的条数与诊断输出
+（BLE MAC、本机用户路径、WifiScoreCard base64 串已替换）。
+15 MB 的装机 APK 不入库，换成 `mibandhub-apk-dex.txt`（sha256 + 字节数 + dex 命中数）。
+
+### 本轮没有动的
+
+手环 MOCK 迁移、自动拉取失败的静默分支、日志 UTC 时间戳——都在 `KNOWN-ISSUES.md` 里记着，
+前两条要改手机仓库或涉及界面行为，第三条会改变已有日志的可比性，都没有顺手改。
+也没有重新构建装机任何 APK，没有提交或推送。

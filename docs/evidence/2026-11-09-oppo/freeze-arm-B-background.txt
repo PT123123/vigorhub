@@ -1,0 +1,20 @@
+ARM B: gymbuddy 退后台（把 mibandhub 切到前台）
+Starting: Intent { cmp=com.mibandhub.app/.MainActivity }
+Warning: Activity not started, its current task has been brought to the front
+--- curl /info ---
+
+HTTP=000 bytes=0 err=Connection timed out after 8012 milliseconds
+--- dumpsys wifi locks ---
+Active lock owners: {10095=1}
+Inactive lock owners: {10596=1}
+Multicast Locks held:
+    Multicaster{mdns-android uid=10095}
+    Multicaster{gymbuddy-lan-sync uid=10596}
+
+（原输出后面的 WifiScoreCard base64 网络历史 blob 与本次验证无关，已删）
+--- logcat freeze ---
+11-09 12:30:35.675  1953  2609 I WifiMulticastLockManager: Handling importance changed for uid=10596, isNowActive=false, importance=400
+11-09 12:30:41.047  1953  3256 D OplusHansFreezeMonitor: onUidFrozenChanged success + uid = 10596, frozen = true
+11-09 12:30:41.047  1953  3256 D WifiMulticastLockManager: onUidFrozenChanged uid = 10596 frozen = true
+11-09 12:30:41.048  1953  3256 D WifiMulticastLockManager: all multicase uid frozen  start filter multicase
+11-09 12:30:41.048  1953  3256 D MediaFocusControlExtImpl: onUidFrozenChanged success + uid = 10596, frozen = true

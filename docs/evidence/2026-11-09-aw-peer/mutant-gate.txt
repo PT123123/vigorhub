@@ -1,0 +1,8 @@
+[control] control fail=0 skip=0 exit=0 -> GREEN as required
+[mutant-bind] mutant fail=2 skip=0 exit=1 expected-red-check=HIT -> RED on the expected check
+    red checks: listener is bound to Any (wildcard), not LocalHost-only | restart still binds Any (not LocalHost-only)
+[mutant-fp] mutant fail=1 skip=0 exit=1 expected-red-check=HIT -> RED on the expected check
+    red checks: fingerprint differs from hub namespace (same host+user must not collide)
+
+src sha256: 3F96E131F7CF08BADC08EDCF7C595ACA8C6B4FC2382CFF67660382BDBC2E92B7
+GATE_PASS

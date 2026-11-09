@@ -1,0 +1,7 @@
+Active lock owners: {10596=1, 10095=1}
+Inactive lock owners: {}
+Multicast Locks held:
+    Multicaster{mdns-android uid=10095}
+    Multicaster{gymbuddy-lan-sync uid=10596}
+
+（原输出后面还跟着 WifiScoreCard 的 base64 网络历史 blob，与本次验证无关，已删）

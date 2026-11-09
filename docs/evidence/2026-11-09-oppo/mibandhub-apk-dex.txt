@@ -1,0 +1,32 @@
+# 装机 APK 身份
+来源: adb shell pm path com.mibandhub.app
+拉取时间: 2026-11-09 12:19 (本地)
+字节数: 15524477
+sha256: 7a4742490529539d901db698ede168c3e8d42f79643afd06cd5b3a614242a052
+
+# dex 里的 relay 类（证明代码装进去了，不是没打包）
+classes.dex -> 0 hits
+classes2.dex -> 0 hits
+classes3.dex -> 29 hits
+
+# classes3.dex 命中明细
+&com.mibandhub.app.relay.LanRelayServer
+'com.mibandhub.app.relay.RelayRepository
+(Lcom/mibandhub/app/relay/LanRelayServer;
+(Lcom/mibandhub/app/relay/RelayViewModel;
+)Lcom/mibandhub/app/relay/RelayRepository;
++ 1 LanRelayServer.kt
++ 1 RelayRepository.kt
+-com.mibandhub.app.relay.RelayRepository$get$1
+-com.mibandhub.app.relay.RelayRepository$get$2
+.com.mibandhub.app.relay.LanRelayServer$start$3
+/Lcom/mibandhub/app/relay/RelayRepository$get$1;
+/Lcom/mibandhub/app/relay/RelayRepository$get$2;
+0Lcom/mibandhub/app/relay/LanRelayServer$start$3;
+0com.mibandhub.app.relay.RelayViewModel$refresh$1
+0com.mibandhub.app.relay.RelayViewModel$setMode$1
+1Lcom/mibandhub/app/relay/RelayRepository$get$1$1;
+1Lcom/mibandhub/app/relay/RelayRepository$get$1$1<
+1com.mibandhub.app.relay.RelayRepository$syncNow$1
+1com.mibandhub.app.relay.RelayViewModel$setAlias$1
+2Lcom/mibandhub/app/relay/RelayViewModel$refresh$1;

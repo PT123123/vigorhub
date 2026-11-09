@@ -1,0 +1,18 @@
+{
+  "at": "2026-11-09T04:15:20.626Z",
+  "lan_port": 18765,
+  "lan_enabled": true,
+  "device_name": "小米手环5",
+  "device_mac": "[REDACTED-BLE-MAC]",
+  "counts": {
+    "records": 0,
+    "notes": 0,
+    "hiit": 0,
+    "stair": 0,
+    "sleeps": 46,
+    "hr": 1195,
+    "measures": 1,
+    "usage": 118,
+    "log": 31
+  }
+}

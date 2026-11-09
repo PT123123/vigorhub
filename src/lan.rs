@@ -51,11 +51,14 @@ fn port_candidates(preferred: u16) -> Vec<u16> {
         .collect()
 }
 
-/// 设备宣告（UDP 组播载荷）。`device_type` 用于区分桌面 / 手机。
+/// 设备宣告（UDP 组播载荷）。`device_type` 区分「数据源」与「另一台 hub」：
+/// `phone`（手环保姆）、`aw`（aw-qtui 的 ActivityWatch 伴随服务）都真的提供
+/// `/snapshot`，会被发现并自动拉取；`desktop` 是另一台健康运动 hub，见
+/// [`peer_from_announce`] 里为什么必须挡掉。
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct DeviceInfo {
     pub alias: String,
-    pub device_type: String, // "desktop" | "phone"
+    pub device_type: String, // "desktop" | "phone" | "aw"
     pub port: u16,
     pub protocol: String, // "http"
     pub fingerprint: String,
@@ -276,6 +279,15 @@ fn run_server(slot: Arc<ServerSlot>, preferred_port: u16) {
     send_event(LanEvent::Log("局域网服务已停止".into(), "info".into()));
 }
 
+/// 推送来源标签必须带对端 IP：本机 aw-qtui relay 也从 127.0.0.1 推同一个端点，
+/// 只写 "push" 时日志里两者无法区分，排查「到底哪台设备上传了」只能靠猜。
+fn push_source(remote: Option<&SocketAddr>) -> String {
+    match remote {
+        Some(addr) => format!("push:{}", addr.ip()),
+        None => "push".into(),
+    }
+}
+
 fn handle_request(mut req: tiny_http::Request) {
     let method = req.method().clone();
     let url = req.url().to_string();
@@ -285,13 +297,14 @@ fn handle_request(mut req: tiny_http::Request) {
             let _ = req.respond(json_response(body));
         }
         (tiny_http::Method::Post, "/api/health-motion/v1/push") => {
+            let source = push_source(req.remote_addr());
             let mut buf = String::new();
             let _ = req.as_reader().read_to_string(&mut buf);
             match serde_json::from_str::<Snapshot>(&buf) {
                 Ok(snap) => {
                     send_event(LanEvent::SnapshotReceived {
                         snapshot: snap,
-                        source: "push".into(),
+                        source,
                     });
                     let _ = req.respond(json_response(r#"{"ok":true}"#.into()));
                 }
@@ -427,21 +440,7 @@ fn run_discovery(alias: String) {
                 match sock.recv_from(&mut buf) {
                     Ok((n, src)) => {
                         if let Ok(text) = std::str::from_utf8(&buf[..n]) {
-                            if let Ok(a) = serde_json::from_str::<Announce>(text) {
-                                // 忽略自身与其它桌面
-                                if a.info.device_type == "desktop"
-                                    || a.info.fingerprint == our_fingerprint()
-                                {
-                                    continue;
-                                }
-                                let peer = crate::model::Peer {
-                                    alias: a.info.alias.clone(),
-                                    fingerprint: a.info.fingerprint.clone(),
-                                    device_type: a.info.device_type.clone(),
-                                    ip: src.ip().to_string(),
-                                    port: a.info.port,
-                                    last_seen: now_secs(),
-                                };
+                            if let Some(peer) = peer_from_announce(text, &src.ip().to_string()) {
                                 send_event(LanEvent::Peer(peer));
                             }
                         }
@@ -460,6 +459,33 @@ fn run_discovery(alias: String) {
             }
         }
     }
+}
+
+/// 从一条组播宣告解出「可拉取的对端」；`None` = 这条宣告应当忽略。
+///
+/// 只挡两类，其余一律当成数据源收下：
+///  - `device_type == "desktop"`：另一台健康运动 hub。它的 `/snapshot` 明确回
+///    `{"ok":false,"error":"snapshot not provided by desktop"}`（见 [`handle_request`]），
+///    互拉只会每 60 秒刷一条失败日志，所以在发现阶段就挡掉。
+///  - 指纹等于自己：本机宣告经组播环回又被自己收到。
+///
+/// `aw`（aw-qtui）不在排除之列——它和手机一样真的提供 `/snapshot`。注意它常常
+/// 就跑在**本机**：那时源 IP 也是 127.0.0.1，唯一能把它和 hub 自己分开的是指纹，
+/// 所以两边的指纹派生命名空间必须不同（hub 用 `health-motion|`，aw-qtui 用
+/// `aw-qtui|`）。这条契约由 `aw_fingerprint_namespace_differs_from_hub` 钉住。
+fn peer_from_announce(text: &str, src_ip: &str) -> Option<crate::model::Peer> {
+    let a: Announce = serde_json::from_str(text).ok()?;
+    if a.info.device_type == "desktop" || a.info.fingerprint == our_fingerprint() {
+        return None;
+    }
+    Some(crate::model::Peer {
+        alias: a.info.alias,
+        fingerprint: a.info.fingerprint,
+        device_type: a.info.device_type,
+        ip: src_ip.to_string(),
+        port: a.info.port,
+        last_seen: now_secs(),
+    })
 }
 
 /// 用「连 8.8.8.8」的技巧拿到本机出站 IPv4，作为组播加入的接口地址。
@@ -735,6 +761,10 @@ mod tests {
     use super::*;
     use crate::model::{HrSample, Measure, SleepNight};
 
+    /// `LAN_TX` 是进程级全局。真起 HTTP 服务、要收事件的两个测试必须串行：
+    /// 并行时后一个 set_sender 会把前一个的通道换掉，前一个 try_recv 拿到 Closed。
+    static SENDER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn snapshot_roundtrip() {
         let snap = Snapshot {
@@ -1002,5 +1032,188 @@ mod tests {
         }
         assert!(pull_is_due(&last, "fp-a"), "超过间隔后应再拉一次");
         assert_eq!(last.len(), 2, "同一设备不能产生重复记录");
+    }
+
+    #[test]
+    fn push_source_labels_peer_ip() {
+        let phone: SocketAddr = "198.51.100.58:54321".parse().unwrap();
+        assert_eq!(push_source(Some(&phone)), "push:198.51.100.58");
+        // 本机 aw-qtui relay 走同一个端点，必须能和手机推送区分开。
+        let relay: SocketAddr = "127.0.0.1:4455".parse().unwrap();
+        assert_eq!(push_source(Some(&relay)), "push:127.0.0.1");
+        assert_eq!(push_source(None), "push");
+    }
+
+    #[test]
+    fn push_event_carries_peer_ip() {
+        use std::io::Write;
+
+        let _guard = SENDER_LOCK.lock().unwrap();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let (tx, rx) = async_channel::unbounded::<LanEvent>();
+        set_sender(tx);
+
+        let body = r#"{"gym":{"records":[],"notes":[],"hiit_sessions":[],"stair_sessions":[]}}"#;
+        let request = format!(
+            "POST /api/health-motion/v1/push HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let client = thread::spawn(move || {
+            let mut sock = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            sock.write_all(request.as_bytes()).unwrap();
+            sock.flush().unwrap();
+        });
+
+        let incoming = server
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .expect("应收到推送请求");
+        handle_request(incoming);
+        client.join().unwrap();
+
+        // send_event 是同步投递，handle_request 返回时事件已在通道里。
+        match rx.try_recv().expect("应产生 SnapshotReceived 事件") {
+            LanEvent::SnapshotReceived { source, .. } => assert_eq!(
+                source, "push:127.0.0.1",
+                "推送事件必须带对端 IP，否则日志里分不清手机上传与本机 relay 上传"
+            ),
+            _ => panic!("应产生 SnapshotReceived 事件"),
+        }
+        *LAN_TX.lock().unwrap() = None;
+    }
+
+    /// 造一条组播宣告报文。fingerprint 显式给，避免撞上本测试进程自己的指纹。
+    fn announce_json(device_type: &str, fingerprint: &str, port: u16) -> String {
+        serde_json::to_string(&Announce {
+            info: DeviceInfo {
+                alias: "测试对端".into(),
+                device_type: device_type.into(),
+                port,
+                protocol: "http".into(),
+                fingerprint: fingerprint.into(),
+            },
+            announce: true,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn aw_announce_is_discovered_as_pullable_peer() {
+        // aw-qtui 的伴随服务是数据源，必须能被发现并进入自动拉取队列。
+        let p = peer_from_announce(&announce_json("aw", "fp-aw-test", 45123), "127.0.0.1")
+            .expect("aw 宣告应当被接受");
+        assert_eq!(p.device_type, "aw");
+        assert_eq!(p.port, 45123);
+        // 本机 AW 伴随服务的源 IP 就是回环，不能因为「看起来像自己」被丢掉。
+        assert_eq!(p.ip, "127.0.0.1");
+        assert_eq!(p.fingerprint, "fp-aw-test");
+    }
+
+    #[test]
+    fn phone_announce_is_still_discovered() {
+        let p = peer_from_announce(&announce_json("phone", "fp-phone-test", 36831), "198.51.100.48")
+            .expect("手机宣告应当被接受");
+        assert_eq!(p.device_type, "phone");
+        assert_eq!(p.ip, "198.51.100.48");
+    }
+
+    #[test]
+    fn desktop_announce_is_ignored_because_it_serves_no_snapshot() {
+        // 另一台 hub 的 /snapshot 回 ok:false，收下来只会每 60 秒刷一条拉取失败。
+        assert!(
+            peer_from_announce(&announce_json("desktop", "fp-other-hub", 18765), "198.51.100.9")
+                .is_none(),
+            "其它健康运动 hub 不该进入可拉取列表"
+        );
+    }
+
+    #[test]
+    fn own_fingerprint_announce_is_ignored() {
+        assert!(
+            peer_from_announce(
+                &announce_json("aw", &our_fingerprint(), 45123),
+                "127.0.0.1"
+            )
+            .is_none(),
+            "指纹等于自己的宣告是组播环回，必须忽略"
+        );
+    }
+
+    #[test]
+    fn malformed_announce_is_ignored() {
+        assert!(peer_from_announce("not json", "127.0.0.1").is_none());
+        assert!(peer_from_announce("", "127.0.0.1").is_none());
+    }
+
+    /// 跨仓库契约：aw-qtui 与 hub 常常跑在**同一台机器同一个用户**下，
+    /// 两边指纹若用同一套派生就会相等，hub 会把本机 AW 伴随服务当成自己丢掉，
+    /// 「本机 ActivityWatch 数据同步过去」这条路直接断在发现阶段。
+    /// 这里钉住 hub 这一半：命名空间前缀必须是 health-motion|，且换成 aw-qtui|
+    /// 必须得到不同的值。aw-qtui 那一半由它的 tools/vigorhubpeer_selftest.cpp 钉。
+    #[test]
+    fn aw_fingerprint_namespace_differs_from_hub() {
+        fn fnv(seed: &str) -> String {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in seed.as_bytes() {
+                h ^= *b as u64;
+                h = h.wrapping_mul(0x100_0000_01b3);
+            }
+            format!("{h:032x}")
+        }
+        let host = std::env::var("COMPUTERNAME").unwrap_or_default();
+        let user = std::env::var("USERNAME").unwrap_or_default();
+        let hub_seed = format!("health-motion|{host}|{user}");
+        let aw_seed = format!("aw-qtui|{host}|{user}");
+        assert_eq!(our_fingerprint(), fnv(&hub_seed), "hub 指纹派生口径变了");
+        assert_ne!(
+            fnv(&aw_seed),
+            our_fingerprint(),
+            "同机同用户下 aw-qtui 指纹必须不等于 hub 指纹，否则本机 AW 永远发现不了"
+        );
+    }
+
+    /// 真起一个 HTTP 服务冒充 AW 伴随服务，走真正的 [`pull_once`] 把数据拉回来。
+    /// 这条覆盖的是用户要的那条路：桌面端**主动拉**本机/局域网 ActivityWatch 数据。
+    #[test]
+    fn pull_once_ingests_aw_snapshot_from_companion() {
+        let _guard = SENDER_LOCK.lock().unwrap();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let day = crate::model::today_epoch_day();
+        let body = format!(
+            r#"{{"aw":{{"app_usage":[{{"day":{day},"source":"desktop","app":"msedge","active_sec":3600}}],"cursors":[{{"bucket":"aw-watcher-window_host","last_id":42}}]}}}}"#
+        );
+        let responder = thread::spawn(move || {
+            let req = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .expect("应收到 snapshot 拉取请求");
+            assert_eq!(req.url(), "/api/health-motion/v1/snapshot");
+            let resp = tiny_http::Response::from_string(body)
+                .with_header("Content-Type: application/json".parse::<tiny_http::Header>().unwrap());
+            req.respond(resp).unwrap();
+        });
+
+        let (tx, rx) = async_channel::unbounded::<LanEvent>();
+        set_sender(tx);
+        assert!(pull_once("127.0.0.1", port, false), "拉取应当成功");
+        responder.join().unwrap();
+
+        let ev = rx.try_recv().expect("应产生 SnapshotReceived 事件");
+        match &ev {
+            LanEvent::SnapshotReceived { source, .. } => {
+                assert_eq!(source, "pull:127.0.0.1", "拉取事件要带来源 IP")
+            }
+            _ => panic!("应产生 SnapshotReceived 事件"),
+        }
+        let mut m = AppModel::new();
+        apply_event(&mut m, ev);
+        assert_eq!(m.usage.len(), 1, "AW 使用聚合应当落进模型");
+        assert_eq!(m.usage[0].app, "msedge");
+        assert_eq!(m.usage[0].active_sec, 3600);
+        assert_eq!(m.usage_seconds_on_day(day), 3600);
+        assert_eq!(m.aw_cursors.len(), 1);
+        *LAN_TX.lock().unwrap() = None;
     }
 }

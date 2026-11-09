@@ -1198,7 +1198,7 @@ impl RootView {
                                 .w(px(70.))
                                 .text_size(px(12.))
                                 .text_color(rgb(theme::TEXT_MUTED))
-                                .child(p.device_type.clone()),
+                                .child(p.device_type_label().to_string()),
                         )
                         .child(
                             div()
