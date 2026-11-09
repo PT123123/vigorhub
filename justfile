@@ -1,4 +1,4 @@
-# 健康运动 - 任务运行器（just）
+# VigorHub - 任务运行器（just）
 # 默认 shell 用 sh（Git Bash）；Windows 上若没有 sh，可改为 set shell := ["powershell.exe", "-NoProfile", "-Command"]
 
 set shell := ["sh", "-c"]
@@ -41,7 +41,7 @@ bump-version:
 # bump 必须在 cargo build 之前 —— 否则目录名是 0.1.1、里面的 exe 还带着 0.1.0 的号
 # （版本号是编译期常量，winresource 会写进 PE 版本资源）。
 # --no-bump 阶段会核对 exe 内嵌 FileVersion 与目录名是否一致，不一致就报错。
-# 发布构建并部署到 C:\workshop\health-motion-<版本>（每次 PATCH +1）。
+# 发布构建并部署到 C:\workshop\vigorhub-<版本>（每次 PATCH +1）。
 deploy-workshop: icon bump-version
     cargo build --release
     python tools/deploy_workshop.py --no-bump

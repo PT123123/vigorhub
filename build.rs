@@ -30,9 +30,9 @@ fn main() {
     let mut res = winresource::WindowsResource::new();
     res.set_icon("assets/app.ico");
     // 版本信息用 ASCII：rc.exe 对 .rc 里的非 ASCII 字符串编码不稳，中文容易乱码。
-    res.set("ProductName", "Health Motion");
-    res.set("FileDescription", "Health Motion desktop health data hub");
-    res.set("OriginalFilename", "health-motion.exe");
+    res.set("ProductName", "VigorHub");
+    res.set("FileDescription", "VigorHub desktop health data hub");
+    res.set("OriginalFilename", "vigorhub.exe");
     if let Err(e) = res.compile() {
         // 没装 Windows SDK 的机器仍应能编译；只是 exe 缺内嵌图标。
         println!(

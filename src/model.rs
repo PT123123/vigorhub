@@ -238,7 +238,7 @@ impl Peer {
         match self.device_type.as_str() {
             "phone" => "手机",
             "aw" => "电脑使用",
-            "desktop" => "健康运动",
+            "desktop" => "VigorHub",
             other => other,
         }
     }
@@ -926,7 +926,7 @@ mod tests {
         };
         assert_eq!(mk("phone").device_type_label(), "手机");
         assert_eq!(mk("aw").device_type_label(), "电脑使用");
-        assert_eq!(mk("desktop").device_type_label(), "健康运动");
+        assert_eq!(mk("desktop").device_type_label(), "VigorHub");
         // 以后局域网里加了新种类，界面上至少还能看见它自称什么，而不是空白。
         assert_eq!(mk("watch").device_type_label(), "watch");
     }

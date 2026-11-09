@@ -2,7 +2,7 @@
 """核验 exe 里是否真的内嵌了图标（纯读文件解析 PE 资源目录，不调用任何系统 API）。
 
 用法：python tools/verify_icon.py [exe 路径]
-默认检查 target/debug/health-motion.exe。
+默认检查 target/debug/vigorhub.exe。
 
 排查顺序里这是第 1 步：先确认 RT_GROUP_ICON / RT_ICON 存在、条目几个，
 再谈图标长什么样。运行期 API（setWindowIcon 一类）永远改不到这份构建期资源。
@@ -77,7 +77,7 @@ def describe(raw):
 
 def main():
     root = pathlib.Path(__file__).resolve().parents[1]
-    exe = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else root / "target/debug/health-motion.exe"
+    exe = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else root / "target/debug/vigorhub.exe"
     data = exe.read_bytes()
     rsrc_rva, rsrc_size, base, rva2off = read_pe(data)
     print(f"exe           : {exe}")

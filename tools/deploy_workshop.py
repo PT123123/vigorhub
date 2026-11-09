@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-deploy_workshop.py —— 把 release 构建发布到 C:\\workshop\\health-motion-<版本>。
+deploy_workshop.py —— 把 release 构建发布到 C:\\workshop\\vigorhub-<版本>。
 
 逻辑与本机其他 Windows 应用（slidetrace / aura / flowtary / taskinformer）的
 deploy_workshop 保持一致：
 
     0. 【构建前】justfile 先调 `--bump-only`：读 Cargo.toml 里 [package] 段的 version，
        把 patch 位 +1（如 0.1.0 -> 0.1.1）并写回，让接下来的 cargo build 带上新版本号；
-    1. `--no-bump` 模式把 target\\release\\health-motion.exe 拷进
-       C:\\workshop\\health-motion-<ver>\\health-motion.exe；
+    1. `--no-bump` 模式把 target\\release\\vigorhub.exe 拷进
+       C:\\workshop\\vigorhub-<ver>\\vigorhub.exe；
     2. 自检「exe 内嵌的 FileVersion == 目录名版本」+「exe 比 Cargo.toml 新」，
        抓「压根没重新构建 / 先构建后 bump」这种假部署。
 
@@ -22,7 +22,7 @@ src/autostart.rs 的 refresh_if_stale 与 src/lan.rs 的 bind_http_server）。
 
     版本号来自 Cargo.toml，是编译期常量（winresource 把 CARGO_PKG_VERSION 写进
     VS_FIXEDFILEINFO 的 FileVersion）。如果「先构建、再 bump、再拷贝」，那么
-    health-motion-<ver> 目录里的 exe 其实带着 <ver-1> 的号 —— 目录名与二进制对不上，
+    vigorhub-<ver> 目录里的 exe 其实带着 <ver-1> 的号 —— 目录名与二进制对不上，
     回头根本分不清哪个目录是哪个构建。
 
 为什么自检用 PE 版本资源、而不是像 aura 那样跑 `exe --version`：
@@ -34,15 +34,15 @@ src/autostart.rs 的 refresh_if_stale 与 src/lan.rs 的 bind_http_server）。
 
 为什么 bump 之后不能加 --locked：
 
-    Cargo.lock 里记着根包自己的版本号（name = "health-motion" 那一条）。改了
+    Cargo.lock 里记着根包自己的版本号（name = "vigorhub" 那一条）。改了
     Cargo.toml 的 version 而 lock 没跟着变时，cargo build --locked 会报
     「the lock file needs to be updated」。这里只动版本号、不涉及依赖解析，
     让 cargo 自己更新 lock 即可。
 
 数据与环境分离：
 
-    二进制放 C:\\workshop\\health-motion-<ver>\\；用户数据仍由程序自己写在
-    %LOCALAPPDATA%\\health-motion\\state.json（见 src/store.rs）。
+    二进制放 C:\\workshop\\vigorhub-<ver>\\；用户数据仍由程序自己写在
+    %LOCALAPPDATA%\\vigorhub\\state.json（见 src/store.rs）。
     两者互不影响，替换构建不会动到数据。
 
 用法（由 justfile 的 deploy-workshop 按此顺序调用）：
@@ -64,11 +64,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 
 CARGO_TOML = os.path.join(ROOT, "Cargo.toml")
-BINARY = os.path.join(ROOT, "target", "release", "health-motion.exe")
+BINARY = os.path.join(ROOT, "target", "release", "vigorhub.exe")
 
 WORKSHOP = r"C:\workshop"
-APP_NAME = "health-motion"
-EXE_NAME = "health-motion.exe"
+APP_NAME = "vigorhub"
+EXE_NAME = "vigorhub.exe"
 
 # ---------------- 版本号读写（只动 [package] 段，且逐字节保留其余内容） ----------------
 
@@ -189,32 +189,36 @@ def exe_file_version(exe_path):
 
 
 def running_instances():
-    """正在运行的 health-motion.exe 的 pid 列表（只读探测，不打扰目标进程）。
+    """正在运行的 vigorhub.exe / 更名前 health-motion.exe 的 pid 列表（只读探测）。
 
     对 tasklist 的原始字节做匹配：中文系统上 tasklist 输出是 GBK，text=True 会按
-    UTF-8 解码并抛 UnicodeDecodeError。要提取的 `"health-motion.exe","1234"` 是纯 ASCII。
+    UTF-8 解码并抛 UnicodeDecodeError。要提取的 `"vigorhub.exe","1234"` 是纯 ASCII。
     探测失败一律返回空表 —— 它只是个提示，不该让整个部署报错。
     """
-    try:
-        proc = subprocess.run(
-            ["tasklist", "/FI", "IMAGENAME eq " + EXE_NAME, "/FO", "CSV", "/NH"],
-            capture_output=True, timeout=20,
-        )
-        return sorted(
-            int(pid)
-            for pid in re.findall(
-                rb'"' + re.escape(EXE_NAME.encode("ascii")) + rb'","(\d+)"',
-                proc.stdout,
+    pids = []
+    # 更名前留下的旧构建也列出来：新进程启动时的 src/instance.rs 会请它优雅退出。
+    for name in (EXE_NAME, "health-motion.exe"):
+        try:
+            proc = subprocess.run(
+                ["tasklist", "/FI", "IMAGENAME eq " + name, "/FO", "CSV", "/NH"],
+                capture_output=True, timeout=20,
             )
-        )
-    except Exception:
-        return []
+            pids.extend(
+                int(pid)
+                for pid in re.findall(
+                    rb'"' + re.escape(name.encode("ascii")) + rb'","(\d+)"',
+                    proc.stdout,
+                )
+            )
+        except Exception:
+            continue
+    return sorted(set(pids))
 
 
 # ---------------- 启动最近一次部署 ----------------
 
 def run_latest():
-    """启动 C:\\workshop 下版本号最大的 health-motion-<ver>\\health-motion.exe。
+    """启动 C:\\workshop 下版本号最大的 vigorhub-<ver>\\vigorhub.exe。
 
     按版本数值排序而不是目录名字典序，否则 0.1.10 会排在 0.1.9 前面。
     用 DETACHED_PROCESS 让 GUI 进程脱离 shell，避免 just 一直等着不返回。
@@ -253,7 +257,7 @@ def run_latest():
 
 def main() -> None:
     ap = argparse.ArgumentParser(
-        description="把 health-motion 的 release 构建发布到 C:\\workshop\\health-motion-<版本>")
+        description="把 vigorhub 的 release 构建发布到 C:\\workshop\\vigorhub-<版本>")
     ap.add_argument("--bump-only", action="store_true",
                     help="只把 Cargo.toml 的 patch +1 并写回（构建前调用），不做拷贝")
     ap.add_argument("--no-bump", action="store_true",

@@ -1,4 +1,4 @@
-//! 健康运动 的主界面（「深空玻璃」版）。
+//! VigorHub 的主界面（「深空玻璃」版）。
 //!
 //! 布局：左侧 216px 分组导航 → 顶栏（状态 / 开关 / 主操作）→ 内容区。
 //! 每个页面统一「眉标 + 大标题 + 说明 → 卡片内容」的层级。
@@ -15,7 +15,7 @@ use gpui::prelude::*;
 
 use crate::model::{epoch_day_to_date, now_string, AppModel, AppUsage, Measure, SleepNight};
 use crate::store;
-use crate::ui::charts::{bars, bars_fmt, section, stat_card, stat_card_text};
+use crate::ui::charts::{app_color, bars, bars_fmt, section, stat_card, stat_card_text, usage_timeline};
 use crate::ui::components as c;
 use crate::ui::dashboard::{self, DashboardView, Range};
 use crate::ui::theme;
@@ -353,7 +353,7 @@ impl RootView {
                         div()
                             .text_size(px(10.))
                             .text_color(rgb(theme::TEXT_DIM))
-                            .child("健康运动 · 桌面中转站"),
+                            .child("桌面数据中转站"),
                     ),
             );
 
@@ -1242,6 +1242,20 @@ impl RootView {
                     .child(stat_card_text("今日最常用", top_today, rgb(theme::ORANGE)))
                     .child(stat_card("数据源", active_sources as f32, rgb(theme::MINT))),
             )
+            .child(c::panel(
+                "今日使用时间轴 · 碎片图",
+                "按应用时长占比拼成 · 数据为聚合值，非严格时间先后",
+                usage_timeline(
+                    &m.usage_top_apps(today, 12)
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (app, sec))| {
+                            (app.clone(), *sec as f32 / 3600.0, app_color(i))
+                        })
+                        .collect::<Vec<_>>(),
+                    "h",
+                ),
+            ))
             .child(c::panel(
                 "每日屏幕时长 · 近 14 天",
                 "单位：小时",

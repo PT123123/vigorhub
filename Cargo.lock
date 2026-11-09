@@ -2705,24 +2705,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 
 [[package]]
-name = "health-motion"
-version = "0.1.5"
-dependencies = [
- "anyhow",
- "async-channel 2.5.0",
- "gpui",
- "serde",
- "serde_json",
- "socket2 0.5.10",
- "tiny_http",
- "tray-icon",
- "ureq",
- "windows-sys 0.61.2",
- "winreg 0.52.0",
- "winresource",
-]
-
-[[package]]
 name = "heck"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6523,6 +6505,24 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vigorhub"
+version = "0.1.5"
+dependencies = [
+ "anyhow",
+ "async-channel 2.5.0",
+ "gpui",
+ "serde",
+ "serde_json",
+ "socket2 0.5.10",
+ "tiny_http",
+ "tray-icon",
+ "ureq",
+ "windows-sys 0.61.2",
+ "winreg 0.52.0",
+ "winresource",
+]
 
 [[package]]
 name = "vswhom"
