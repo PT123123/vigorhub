@@ -49,7 +49,7 @@ pub fn create_tray() -> anyhow::Result<()> {
     .expect("构建托盘菜单");
 
     let tray = TrayIconBuilder::new()
-        .with_tooltip("健康运动")
+        .with_tooltip("VigorHub")
         .with_icon(icon)
         .with_menu(Box::new(menu))
         .build()?;

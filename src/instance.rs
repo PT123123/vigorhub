@@ -1,18 +1,21 @@
 //! 单实例升级握手：启动新版本时，让仍在运行的旧版本实例优雅退出。
 //!
-//! 版本化部署每次换 `C:\workshop\health-motion-<版本>\` 目录，旧 exe 从不被覆盖。
+//! 版本化部署每次换 `C:\workshop\vigorhub-<版本>\` 目录，旧 exe 从不被覆盖。
 //! 于是「明明跑了新版、界面却还是旧的」几乎总是因为旧进程还活着：它占着系统托盘、
-//! TCP 端口、UDP 组播，以及 `%LOCALAPPDATA%\health-motion\state.json`。
+//! TCP 端口、UDP 组播，以及 `%LOCALAPPDATA%\vigorhub\state.json`。
 //!
 //! 这里在 `Application::new()` **之前**做一次握手：
 //!
-//! 1. 枚举所有顶层窗口，找出 exe 文件名为 `health-motion.exe`、**路径与当前 exe 不同**
-//!    的进程（即旧版本实例）。同路径实例不动，避免误伤用户有意的双开；
+//! 1. 枚举所有顶层窗口，找出 exe 名为 `vigorhub.exe`（或更名前的
+//!    `health-motion.exe`）、**路径与当前 exe 不同**的进程（即旧版本实例）。
+//!    同路径实例不动，避免误伤用户有意的双开；
 //! 2. 向这些窗口 `PostMessageW(WM_CLOSE)`，让它们走 GPUI 的正常关闭链路
 //!    （窗口销毁 → `on_app_quit` → `lan/aw::shutdown` → 注销托盘），
 //!    而不是 `TerminateProcess` 硬杀，后台线程与状态文件都能干净收尾；
 //! 3. 最多等 8 秒确认进程真的退出，超时只警告，绝不硬杀。
 //!
+//! 保留旧 exe 名是为了这次更名本身：桌面此刻可能还开着 `health-motion.exe`，
+//! 新名字的进程启动时必须还能把它请走，否则又变成两个实例抢端口。
 //! 只依赖 Windows 标准消息，所以**旧版本（没有本模块）同样能响应**：WM_CLOSE 对
 //! 任何 GPUI 窗口都有效。非 Windows 平台退化为空实现。
 
@@ -30,7 +33,8 @@ mod imp {
         PostMessageW, WM_CLOSE,
     };
 
-    const EXE_NAME: &str = "health-motion.exe";
+    /// 当前名 + 更名前的旧名，两个都算「我们自己的实例」。
+    const EXE_NAMES: [&str; 2] = ["vigorhub.exe", "health-motion.exe"];
     /// 单个旧实例的最长等待时间。宁可让新实例晚几秒起来，也不硬杀旧进程。
     const WAIT_MS: u32 = 8000;
 
@@ -98,7 +102,7 @@ mod imp {
         retired
     }
 
-    /// EnumWindows 回调：只挑出「同名 exe、不同目录」的顶层窗口。
+    /// EnumWindows 回调：只挑出「自家 exe 名、不同路径」的顶层窗口。
     unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> i32 {
         let scan = unsafe { &mut *(lparam as *mut Scan) };
         let mut pid = 0u32;
@@ -152,7 +156,10 @@ mod imp {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("");
-        name.eq_ignore_ascii_case(EXE_NAME) && norm(path) != current
+        let ours = EXE_NAMES
+            .iter()
+            .any(|known| name.eq_ignore_ascii_case(known));
+        ours && norm(path) != current
     }
 
     /// Windows 路径大小写不敏感，且可能带 `\\?\` 前缀。
@@ -168,23 +175,30 @@ mod imp {
         use super::*;
 
         #[test]
-        fn only_other_directories_count_as_legacy() {
-            let cur = norm(r"C:\workshop\health-motion-0.1.6\health-motion.exe");
-            assert!(!is_legacy(r"C:\workshop\health-motion-0.1.6\health-motion.exe", &cur));
+        fn only_other_paths_count_as_legacy() {
+            let cur = norm(r"C:\workshop\vigorhub-0.1.6\vigorhub.exe");
+            assert!(!is_legacy(r"C:\workshop\vigorhub-0.1.6\vigorhub.exe", &cur));
+            assert!(is_legacy(r"C:\workshop\vigorhub-0.1.5\vigorhub.exe", &cur));
+            assert!(is_legacy(r"C:\Users\user\Desktop\vigorhub\target\debug\vigorhub.exe", &cur));
+            assert!(!is_legacy(r"C:\workshop\other\tool.exe", &cur));
+        }
+
+        #[test]
+        fn pre_rename_exe_is_still_recognized_as_legacy() {
+            let cur = norm(r"C:\Users\user\Desktop\vigorhub\target\debug\vigorhub.exe");
             assert!(is_legacy(r"C:\workshop\health-motion-0.1.5\health-motion.exe", &cur));
             assert!(is_legacy(r"C:\Users\user\Desktop\vigorhub\target\debug\health-motion.exe", &cur));
-            assert!(!is_legacy(r"C:\workshop\other\tool.exe", &cur));
         }
 
         #[test]
         fn path_comparison_ignores_case_and_separators() {
             assert_eq!(
-                norm(r"C:/Workshop/Health-Motion-0.1.5/Health-Motion.exe"),
-                norm(r"c:\workshop\health-motion-0.1.5\health-motion.exe")
+                norm(r"C:/Workshop/VigorHub-0.1.5/VigorHub.exe"),
+                norm(r"c:\workshop\vigorhub-0.1.5\vigorhub.exe")
             );
             assert_eq!(
-                norm(r"\\?\C:\workshop\health-motion-0.1.5\health-motion.exe"),
-                norm(r"c:\workshop\health-motion-0.1.5\health-motion.exe")
+                norm(r"\\?\C:\workshop\vigorhub-0.1.5\vigorhub.exe"),
+                norm(r"c:\workshop\vigorhub-0.1.5\vigorhub.exe")
             );
         }
     }

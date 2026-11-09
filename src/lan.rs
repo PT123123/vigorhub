@@ -2,6 +2,11 @@
 //!
 //! 设计：桌面端同时扮演两个角色——
 //! 1. **伴随服务器（Quire 式 hub）**：常驻监听本地 HTTP 端口，手机端手环 / gymbuddy
+//! **协议常量与品牌名无关**：下文的 `/api/health-motion/v1/*` URL、
+//! `{"app":"health-motion"}` 和 `health-motion|` 指纹命名空间由手机端与 aw-qtui
+//! 同样硬编码，是跨端契约。项目更名为 VigorHub 后刻意保持原值 —— 改 URL 会立刻
+//! 断掉局域网同步，改指纹前缀会让历史数据被当成新数据重复合并。
+//!
 //!    应用发现桌面后，把数据快照 `POST /api/health-motion/v1/push` 推过来。
 //! 2. **发现 + 拉取客户端（LocalSend 式 P2P）**：通过 UDP 组播 `224.0.0.167:53317`
 //!    广播自身、并监听局域网内的手机宣告；用户在界面点「拉取」时，主动向手机暴露的
@@ -53,7 +58,7 @@ fn port_candidates(preferred: u16) -> Vec<u16> {
 
 /// 设备宣告（UDP 组播载荷）。`device_type` 区分「数据源」与「另一台 hub」：
 /// `phone`（手环保姆）、`aw`（aw-qtui 的 ActivityWatch 伴随服务）都真的提供
-/// `/snapshot`，会被发现并自动拉取；`desktop` 是另一台健康运动 hub，见
+/// `/snapshot`，会被发现并自动拉取；`desktop` 是另一台VigorHub hub，见
 /// [`peer_from_announce`] 里为什么必须挡掉。
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct DeviceInfo {
@@ -293,7 +298,7 @@ fn handle_request(mut req: tiny_http::Request) {
     let url = req.url().to_string();
     match (method, url.as_str()) {
         (tiny_http::Method::Get, "/api/health-motion/v1/info") => {
-            let body = serde_json::to_string(&our_info("健康运动", active_port())).unwrap_or_default();
+            let body = serde_json::to_string(&our_info("VigorHub", active_port())).unwrap_or_default();
             let _ = req.respond(json_response(body));
         }
         (tiny_http::Method::Post, "/api/health-motion/v1/push") => {
@@ -464,7 +469,7 @@ fn run_discovery(alias: String) {
 /// 从一条组播宣告解出「可拉取的对端」；`None` = 这条宣告应当忽略。
 ///
 /// 只挡两类，其余一律当成数据源收下：
-///  - `device_type == "desktop"`：另一台健康运动 hub。它的 `/snapshot` 明确回
+///  - `device_type == "desktop"`：另一台VigorHub hub。它的 `/snapshot` 明确回
 ///    `{"ok":false,"error":"snapshot not provided by desktop"}`（见 [`handle_request`]），
 ///    互拉只会每 60 秒刷一条失败日志，所以在发现阶段就挡掉。
 ///  - 指纹等于自己：本机宣告经组播环回又被自己收到。
@@ -1124,7 +1129,7 @@ mod tests {
         assert!(
             peer_from_announce(&announce_json("desktop", "fp-other-hub", 18765), "198.51.100.9")
                 .is_none(),
-            "其它健康运动 hub 不该进入可拉取列表"
+            "其它VigorHub hub 不该进入可拉取列表"
         );
     }
 

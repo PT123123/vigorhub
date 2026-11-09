@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""生成「健康运动」应用图标，纯标准库实现（zlib + struct，不需要 Pillow）。
+"""生成「VigorHub」应用图标，纯标准库实现（zlib + struct，不需要 Pillow）。
 
 图案：深色圆角方块 + 一条明亮的心电波形（青绿 → 蓝渐变 + 柔光），与深色 UI 呼应。
 

@@ -411,6 +411,85 @@ pub fn heatmap(columns: &[HeatColumn], base: u32) -> Div {
         )
 }
 
+/// 应用色板：使用时间轴碎片图按应用循环取色，保证彼此可区分且与「深空玻璃」不冲突。
+pub const USAGE_PALETTE: &[u32] = &[
+    theme::CYAN,
+    theme::ORANGE,
+    theme::PURPLE,
+    theme::MINT,
+    theme::PINK,
+    theme::ACCENT,
+    theme::GREEN,
+    theme::RED,
+];
+
+/// 按索引（应用排名）取色，循环复用色板。
+pub fn app_color(index: usize) -> u32 {
+    USAGE_PALETTE[index % USAGE_PALETTE.len()]
+}
+
+/// 使用时间轴碎片图：把一段时间（如今日）的使用时长按应用拼成一条彩色碎片带，
+/// 每段宽度 = 该应用时长占当天总量的比例。下方图例给出应用、时长与百分比。
+///
+/// 说明：源数据只保存「天 × 来源 × 应用」的聚合秒数（不存原始事件起止时刻），
+/// 因此碎片按「时长从大到小」排列、是「构成式」而非严格按真实时间先后——这是
+/// 现有数据模型的诚实呈现，要换成真·时间轴需改模型保留事件级数据。
+pub fn usage_timeline(segments: &[(String, f32, u32)], unit: &str) -> Div {
+    if segments.is_empty() {
+        return empty_hint("今天还没有使用记录");
+    }
+    let total: f32 = segments.iter().map(|(_, v, _)| *v).sum();
+    let total = if total <= 0.0 { 1.0 } else { total };
+    let unit = unit.to_string();
+    let bar = div()
+        .flex()
+        .flex_row()
+        .w_full()
+        .h(px(26.))
+        .overflow_hidden()
+        .rounded(px(13.))
+        .bg(rgb(theme::INPUT))
+        .children(segments.iter().map(|(_label, v, color)| {
+            let w = (v / total).clamp(0.0, 1.0);
+            div()
+                .h_full()
+                .w(relative(w))
+                .bg(rgb(*color))
+                .when(w > 0.07, |d| {
+                    d.child(
+                        div()
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .child(format!("{:.0}%", (w * 100.0).round())),
+                            ),
+                    )
+                })
+        }));
+    let legend_items: Vec<(String, u32)> = segments
+        .iter()
+        .map(|(label, v, color)| {
+            let pct = v / total * 100.0;
+            (
+                format!("{} {:.1}{} · {:.0}%", label, v, unit, pct),
+                *color,
+            )
+        })
+        .collect();
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(14.))
+        .child(bar)
+        .child(legend(&legend_items))
+}
+
 /// 把数值映射成 0..4 的强度档位（用于热力图）。
 pub fn heat_level(value: f32, max: f32) -> u8 {
     if value <= 0.0 || max <= 0.0 {

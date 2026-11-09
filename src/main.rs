@@ -1,4 +1,4 @@
-//! 健康运动：桌面中转站。
+//! VigorHub：桌面中转站。
 //! 把手机上的「手环应用」与「gymbuddy」数据通过 WiFi ADB 拉取到本机，
 //! 存入本地 JSON，并在 GPUI 窗口里展示训练 / 睡眠 / 心率的汇总与图表。
 //! 同时提供系统托盘（显示/隐藏/同步/退出）与开机自启（注册表 Run 键）。
@@ -96,13 +96,13 @@ fn main() {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(TitlebarOptions {
-                        title: Some("健康运动".into()),
+                        title: Some("VigorHub".into()),
                         ..Default::default()
                     }),
                     ..Default::default()
                 },
                 |window, cx| {
-                    window.set_window_title("健康运动");
+                    window.set_window_title("VigorHub");
                     // 手机地址完全靠 UDP 组播自动发现，界面不再需要手填 IP 输入框。
                     // AppModel 需包成 Entity 再交给 RootView。
                     let me = cx.new(|_| model.clone());
@@ -115,7 +115,7 @@ fn main() {
 
             // GPUI 按系统外观画标题栏；强制 DWM 沉浸暗色，避免浅色系统下顶一条亮标题栏。
             #[cfg(target_os = "windows")]
-            crate::dark_titlebar::force_dark("健康运动");
+            crate::dark_titlebar::force_dark("VigorHub");
 
             // 初始化系统托盘：启动主线程 dispatch 任务接收托盘命令，并创建托盘图标
             if let Some(root) = root_entity {
@@ -167,7 +167,7 @@ fn main() {
                     crate::lan::set_sender(tx);
                     // 发现常驻（轻量 UDP 组播，不占 TCP 端口）；宣告里的端口由服务启动后
                     // 写入的 ACTIVE_PORT 决定，不需要在这里传固定值。
-                    crate::lan::start_discovery("健康运动".into());
+                    crate::lan::start_discovery("VigorHub".into());
                     // 发现 → 自动拉数据：手机一上线就开始同步，不用点按钮、不用填 IP。
                     crate::lan::start_auto_sync();
                     if autostart_lan {

@@ -1,4 +1,4 @@
-# 健康运动 (health-motion)
+# VigorHub
 
 一个基于 **Rust + GPUI** 的 Windows 桌面应用，作为你手机上两款应用的数据「桌面中转站」：
 
@@ -23,8 +23,8 @@
 - ⏱️ **ActivityWatch 使用数据接入**：桌面使用数据由 aw-qtui 内嵌 relay 推送（`Snapshot.aw`），手机 ActivityWatch 走 adb 端口转发拉取；AFK 自动裁剪、增量幂等，无需改动 ActivityWatch 本身
 - 🌙 **深空玻璃界面**：墨蓝近黑底 + 薄荷青 / 电光蓝双主色，大圆角浮层卡片、细描边、分段控件与真开关；配色与视觉尺度集中在 `src/ui/theme.rs`，可复用视觉组件集中在 `src/ui/components.rs`，Windows 原生标题栏也强制沉浸暗色
 - 🎨 自带应用图标：exe / 任务栏 / 托盘 / 侧边栏共用同一套「心电波形」图案
-- 🛠️ 提供 `just` 任务（`build` / `run` / `clean` / `test` / `icon` / `release` / `bump-version` / `deploy-workshop` / `run-workshop`），部署到版本化目录 `C:\workshop\health-motion-<版本>`
-- 🧪 内置 86 个单元测试覆盖数据解析、去重合并、来源标注、端口顺延、自动同步、图表聚合、ActivityWatch 接入与事件分页翻页逻辑
+- 🛠️ 提供 `just` 任务（`build` / `run` / `clean` / `test` / `icon` / `release` / `bump-version` / `deploy-workshop` / `run-workshop`），部署到版本化目录 `C:\workshop\vigorhub-<版本>`
+- 🧪 内置 88 个单元测试覆盖数据解析、去重合并、来源标注、端口顺延、自动同步、图表聚合、ActivityWatch 接入与事件分页翻页逻辑
 
 ---
 
@@ -35,13 +35,13 @@
    │  adb connect <ip>:5555
    │  adb exec-out run-as <pkg> cat <path>   （调试版应用可读自身私有数据，无需 root）
    ▼
-本机 health-motion
+本机 vigorhub
    ├─ gymbuddy: 读取 files/fitness_data.json（JSON）
    └─ 手环:     读取 files/datastore/band.preferences_pb（Android DataStore = protobuf）
                 其中历史数据为 CSV 字符串，手写 protobuf 解码器解析
    │
    ▼
-归一化 → %LOCALAPPDATA%/health-motion/state.json → GPUI 仪表盘
+归一化 → %LOCALAPPDATA%/vigorhub/state.json → GPUI 仪表盘
 ```
 
 ---
@@ -58,7 +58,7 @@
 ### 拓扑
 
 ```
-手机 (手环 / gymbuddy 应用)               桌面 health-motion
+手机 (手环 / gymbuddy 应用)               桌面 vigorhub
    │  UDP 组播 224.0.0.167:53317           │
    │  ── 宣告自身 alias/指纹/端口 ──▶       │  监听 & 记录为「已发现设备」
    │  ◀── 桌面也广播自身 ──                │
@@ -98,7 +98,7 @@ aw-qtui (ActivityWatch 伴随服务，可能就在本机，也可能是局域网
 | --- | --- | --- |
 | `phone` | 手环保姆 / gymbuddy | 发现为对端，自动拉 `/snapshot` |
 | `aw` | aw-qtui 的 ActivityWatch 伴随服务 | 同上；界面上显示「电脑使用」 |
-| `desktop` | 另一台健康运动 hub | **整条丢掉**——它的 `/snapshot` 明确回 404 `ok:false`（桌面不对外提供快照），互拉只会刷屏失败 |
+| `desktop` | 另一台VigorHub hub | **整条丢掉**——它的 `/snapshot` 明确回 404 `ok:false`（桌面不对外提供快照），互拉只会刷屏失败 |
 
 指纹等于自身的宣告也丢掉（否则同机会把自己当成对端）。由此有一条**跨仓库硬契约**：
 hub 的指纹派生用 `health-motion|{主机名}|{用户名}`，aw-qtui 必须用 `aw-qtui|{主机名}|{用户名}`。
@@ -227,16 +227,41 @@ Windows 的动态端口范围可能被改成从 `1024` 起（本机即如此）�
 6. 应用退出（`on_app_quit`）时调用 `lan::shutdown()`，停 HTTP 服务与发现线程、清空端口记录。
 
 开机自启同样在程序内处理：版本化部署换目录后，`src/autostart.rs::refresh_if_stale`
-在启动时把仍指向旧 `C:\workshop\health-motion-<旧版本>\` 的 `Run` 条目重指到当前 exe；
+在启动时把仍指向旧 `C:\workshop\vigorhub-<旧版本>\` 的 `Run` 条目重指到当前 exe；
 **首次运行默认开启自启**（`needs_default_enable`：仅当「用户从未设置过」且「注册表没有条目」），
 用户显式开关过之后不再自动改动；指向其它位置的自定义路径一律不动。
 
 **旧版本实例退出**也在程序内处理：`src/instance.rs::retire_legacy_instances` 在启动最早期枚举
-顶层窗口，找出 exe 同名但目录不同的旧实例，向它的窗口投递 `WM_CLOSE`，等它走完
-`on_app_quit`（停 LAN / AW 线程、注销托盘）退出后才继续读状态、开窗口；最多等 8 秒，
-超时只警告、**绝不 `TerminateProcess`**。只依赖 Windows 标准消息，所以旧版本没带这段
-代码也能正常响应。因此无论 `just run`（debug）还是 `just run-workshop`，都无需先手动
-从托盘退出旧版，也不会出现两个实例抢端口、托盘和 `state.json`。
+顶层窗口，找出 exe 名为 `vigorhub.exe` 或更名前 `health-motion.exe`、但路径与当前 exe 不同的
+旧实例，向它的可见主窗口投递 `WM_CLOSE`，等它走完 `on_app_quit`（停 LAN / AW 线程、注销托盘）
+退出后才继续读状态、开窗口；最多等 8 秒，超时只警告、**绝不 `TerminateProcess`**。
+只依赖 Windows 标准消息，所以旧版本没带这段代码也能正常响应。因此无论 `just run`（debug）
+还是 `just run-workshop`，都无需先手动从托盘退出旧版，也不会出现两个实例抢端口、托盘和
+`state.json`。
+
+### 从 health-motion 更名为 VigorHub（2026-11-09）
+
+应用标识统一为 VigorHub：包名 / exe 名 `vigorhub.exe`、部署目录
+`C:\workshop\vigorhub-<版本>`、数据目录 `%LOCALAPPDATA%\vigorhub\state.json`、
+注册表 Run 值名 `vigorhub`、窗口标题 / 托盘提示 / 组播别名 / PE 版本信息里的产品名。
+
+改名带来的三处兼容都在程序内自动完成，不需要外部脚本：
+
+- **数据**：`src/store.rs` 在新目录还没有 `state.json` 时，把旧
+  `%LOCALAPPDATA%\health-motion\state.json` 复制一份过来（旧文件保留不删），
+  历史训练 / 睡眠 / 心率 / AW 游标不会清零，回滚旧构建也有原文件可用。
+- **开机自启**：`src/autostart.rs::migrate_legacy_value` 把仍指向我们 exe 的旧
+  `health-motion` Run 值迁成新值名再删旧值；只认自家 exe，不碰别人程序的同名值。
+- **运行中的旧实例**：`src/instance.rs` 同时识别新旧 exe 名，新构建启动时会把还开着的
+  `health-motion.exe` 一并优雅请走。
+
+> **协议常量刻意不改**：`/api/health-motion/v1/*`、`{"app":"health-motion"}` 兜底响应和
+> `health-motion|{host}|{user}` 指纹命名空间是手机端（shouhuan / gymbuddy）与 aw-qtui
+> 同样硬编码的跨端契约，不是品牌名。改 URL 会立刻断掉局域网同步，改指纹前缀会让历史
+> 数据被当成新数据重复合并。要连协议一起重命名，必须三端同时改并做数据去重迁移。
+
+> Windows 防火墙的入站放行是按旧 `health-motion.exe` 建的；换成新 exe 后需要重新允许
+> `vigorhub.exe` 入站（UDP `53317` / TCP `18765`），否则手机可能发现不到桌面。
 
 > 手机端「手填桌面地址」只作为组播失败时的回退，默认端口 `18765`。如果桌面因端口冲突
 > 顺延到了别的端口，以组播宣告里的真实端口为准，或按「局域网」页面显示的实际端口填写。
@@ -245,8 +270,8 @@ Windows 的动态端口范围可能被改成从 `1024` 起（本机即如此）�
 
 桌面 HTTP 服务（`18765`）和 UDP 组播（`53317`）默认会被 Windows Defender 防火墙拦截，导致手机连不上或发现不到。首次使用时请允许入站：
 
-- 方法一（推荐）：弹窗出现时勾选「专用网络」允许 `health-motion.exe`。
-- 方法二（手动）：在「Windows Defender 防火墙 → 高级设置 → 入站规则」新建规则，允许 UDP `53317` 与 TCP（首选 `18765`，若端口自动顺延则按界面显示的实际端口），或直接允许 `health-motion.exe` 全部入站（推荐，端口变了也不用改规则）。
+- 方法一（推荐）：弹窗出现时勾选「专用网络」允许 `vigorhub.exe`。
+- 方法二（手动）：在「Windows Defender 防火墙 → 高级设置 → 入站规则」新建规则，允许 UDP `53317` 与 TCP（首选 `18765`，若端口自动顺延则按界面显示的实际端口），或直接允许 `vigorhub.exe` 全部入站（推荐，端口变了也不用改规则）。
 
 > 仅需在**桌面所在电脑**放行入站；手机端作为客户端 / 推送方通常不需要额外放行。手机与桌面需处于**同一 WiFi / 子网**。
 
@@ -256,7 +281,7 @@ Windows 的动态端口范围可能被改成从 `1024` 起（本机即如此）�
 
 > **主路径（LAN 自动同步）不需要任何 ADB 设置，也不需要记 IP**：手机与电脑在同一 WiFi、
 > 手机端 app 是新版（默认 LAN 模式）即可自动发现并同步。首次使用只需在防火墙放行
-> `health-motion.exe` 入站（见上文「Windows 防火墙」）。
+> `vigorhub.exe` 入站（见上文「Windows 防火墙」）。
 >
 > 手机端「默认 LAN」改动在 `shouhuan` 仓库（`RelayConfig.mode = RelayMode.LAN`、
 > `RelayPrefs` 读取时默认 LAN）；gymbuddy 的 `lansync/` 也已默认开启，且 manifest 必须带
@@ -286,14 +311,14 @@ Windows 的动态端口范围可能被改成从 `1024` 起（本机即如此）�
 项目使用 [`just`](https://github.com/casey/just) 作为任务运行器（类 `make`）：
 
 ```bash
-just build              # 构建（debug）→ target/debug/health-motion.exe
+just build              # 构建（debug）→ target/debug/vigorhub.exe
 just run                # 构建并运行
 just test               # 运行数据层单元测试
 just clean              # 清理 target/
 just icon               # 重新生成应用图标（app.ico / tray.rgba / icon-256.png）
-just release            # 优化构建 → target/release/health-motion.exe
+just release            # 优化构建 → target/release/vigorhub.exe
 just bump-version       # 把 Cargo.toml 的 patch 版本号 +1
-just deploy-workshop    # PATCH +1 → release 构建 → 部署到 C:\workshop\health-motion-<版本>
+just deploy-workshop    # PATCH +1 → release 构建 → 部署到 C:\workshop\vigorhub-<版本>
 just run-workshop       # 启动 C:\workshop 下版本号最新的那份（不重新构建）
 ```
 
@@ -313,11 +338,11 @@ cargo test
    被 `winresource` 写进 PE 的 `FileVersion`。若「先构建、再 bump、再拷贝」，目录名会与
    exe 内嵌版本对不上，回头分不清哪个目录是哪个构建。
 2. `cargo build --release`（`Cargo.lock` 里根包版本由 cargo 自行更新，不能用 `--locked`）。
-3. 拷贝到 `C:\workshop\health-motion-<版本>\health-motion.exe`，随后自检：
+3. 拷贝到 `C:\workshop\vigorhub-<版本>\vigorhub.exe`，随后自检：
    - exe 内嵌 `FileVersion` 必须等于目录名版本（纯读 PE 资源，不启动进程）；
    - exe 的 mtime 必须晚于 `Cargo.toml`，防止「压根没重新构建」就照旧拷贝。
 
-二进制放在版本化目录，用户数据仍写在 `%LOCALAPPDATA%\health-motion\state.json`，
+二进制放在版本化目录，用户数据仍写在 `%LOCALAPPDATA%\vigorhub\state.json`，
 两者互不影响，替换构建不会动到数据。`C:\workshop` 已存在且当前用户可写，无需管理员权限。
 
 部署脚本**只负责发布二进制与自检**，不碰注册表、不改端口、不调 `netsh`。版本化目录换路径后
@@ -369,7 +394,7 @@ cargo test
 | **手机 ActivityWatch** | `src/aw.rs` 对每台在线 adb 设备执行 `adb forward tcp:3560x tcp:5600`，再读同一个 REST API | 手机需安装并运行 ActivityWatch 安卓版（`dev.pt123123.awandroid`）；USB 或无线调试均可。**它的内嵌服务器只在主界面启动后才监听**（`startServerTask` 全仓只有一个调用点），没打开 App 时桌面会出一条点名序列号、让你去打开 App 的 warn 后跳过 |
 
 推送与被拉取两条路报的是同一份聚合表，不会各算一套；两者都归一化为 `usage` 数组
-（`%LOCALAPPDATA%\health-motion\state.json`），按 `(day, source, app)` 替换合并，所以互相覆盖也不会算重。
+（`%LOCALAPPDATA%\vigorhub\state.json`），按 `(day, source, app)` 替换合并，所以互相覆盖也不会算重。
 
 `source` 默认是 `desktop`，aw-qtui 设置页里可以改（`vigorhub/sourceLabel`），留给「局域网里
 不止一台 AW 主机」的情况。**只有一台时别改**：`(day, source, app)` 是替换键，
@@ -392,8 +417,9 @@ cargo test
   去重；撞 40 页上限会出一条 warn，不会静默把中间那段跳过去。
 - 手机每 5 分钟自动轮询一次；顶栏「立即同步」也会立即触发一轮。
 - 「使用」页包含：今日使用 / 近 7 天日均 / 今日最常用应用 / 数据源数，
-  近 14 天每日时长、今日与近 7 天 Top 应用、按设备（桌面 vs 手机）分布；
-  概览页也加了「今日屏幕时间」卡片。
+今日使用时间轴碎片图（按应用时长占比拼成的彩色碎片带，仿 ActivityWatch Timeline 视图）、
+近 14 天每日时长、今日与近 7 天 Top 应用、按设备（桌面 vs 手机）分布；
+概览页也加了「今日屏幕时间」卡片。
 
 手机未安装 AW 安卓版、或装了但没打开（内嵌服务器没监听）时，这一路会跳过该设备，
 但**不再静默**：日志里有一条点名 adb 序列号、说明原因并让你去打开 ActivityWatch 的 warn，
@@ -419,7 +445,7 @@ cargo test
   - **退出**：真正退出应用并移除托盘图标。
 - **开机自启（默认开）**：首次运行时程序自动在注册表
   `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run` 写入
-  `health-motion` 条目（值为当前 exe 完整路径），并把「用户已配置」标记落盘。
+  `vigorhub` 条目（值为当前 exe 完整路径），并把「用户已配置」标记落盘。
   界面右上角的 **「开机自启：开/关」** 按钮可随时关闭；一旦用户显式设置过，
   后续启动一律尊重该选择，绝不会悄悄改回「开」。开关状态启动时按注册表实际值回显。
   部署到新的版本化目录后，程序**启动时自己**检测该条目：若已开启且指向旧的
@@ -459,7 +485,7 @@ GPUI 在 Windows 上按系统外观绘制原生标题栏，因此额外用 `src/
 
 ## 数据存储
 
-- 位置：`%LOCALAPPDATA%/health-motion/state.json`
+- 位置：`%LOCALAPPDATA%/vigorhub/state.json`
 - 内容为归一化后的全部数据（JSON），**仅存于本机**。
 - 该文件已被 `.gitignore` 排除，不会进入版本库。
 
@@ -525,7 +551,7 @@ tools/
 build.rs                 # 构建期把 app.ico 与版本号写进 exe 资源
 justfile                 # 任务运行器：build/run/clean/test/icon/release/bump-version/deploy-workshop/run-workshop
 
-运行 `cargo test` 当前有 86 个单元测试，覆盖数据解析、去重合并、睡眠小时/跨天时刻格式化、
+运行 `cargo test` 当前有 88 个单元测试，覆盖数据解析、去重合并、睡眠小时/跨天时刻格式化、
 端口顺延、自动同步限频、默认自启决策、推送来源归属、组播宣告筛选（`aw` / `phone` 收、
 `desktop` 与自身指纹丢）、跨仓库指纹命名空间、真 socket 拉取 AW 快照、
 AW 事件分页翻页（闭区间 `end`、同毫秒并列按 id 去重、页数上限告警不静默）、
@@ -538,7 +564,7 @@ AW 事件分页翻页（闭区间 `end`、同毫秒并列按 id 去重、页数�
 
 ## 隐私说明
 
-- 所有数据**仅保存在本机** `%LOCALAPPDATA%/health-motion/state.json`，不会上传、分享或转发。
+- 所有数据**仅保存在本机** `%LOCALAPPDATA%/vigorhub/state.json`，不会上传、分享或转发。
 - 代码仓库不包含任何真实健康数据（已被 `.gitignore` 排除），也不包含个人用户名 / 路径等硬编码信息（`adb.exe` 路径按当前用户环境变量推断）。
 - 真机验证的原始 dump（完整快照、`state.json`、无障碍树）放在 `docs/evidence/<日期>/raw/`，
   该子目录被 `.gitignore` 整条排除，只留本地；入库的只有脱敏后的汇总数字与诊断输出。
