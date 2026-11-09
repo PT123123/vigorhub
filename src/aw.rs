@@ -15,7 +15,7 @@
 //! 累计秒数写入 [`crate::model::AppUsage`]。每个桶维护一个事件 `id` 游标
 //! （[`crate::model::AwCursor`]），重复拉取幂等，不会重复累计。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::thread;
@@ -29,8 +29,12 @@ use crate::model::{AppModel, AppUsage, AwCursor};
 const PHONE_FORWARD_BASE_PORT: u16 = 35600;
 /// 首次接入时最多回溯多少天的历史窗口事件（避免一次性吞掉整库历史）。
 const FIRST_PULL_LOOKBACK_DAYS: i64 = 30;
-/// 每个桶单次拉取的事件上限。
-const EVENTS_LIMIT: usize = 5000;
+/// 单页事件条数。aw-server 的 `limit` 只截最新的一页，**不是**窗口总量：
+/// 手机桶实测 50688 条、近 30 天 11147 条，一页 5000 根本装不下，必须往回翻页。
+const EVENTS_PAGE_SIZE: usize = 5000;
+/// 单个桶一轮最多翻多少页（5000 × 40 = 20 万条）。纯粹是防病态桶的死循环阀门，
+/// 正常 30 天窗口两三页就到底；真撞上限会出一条 warn，不静默丢。
+const MAX_EVENT_PAGES: usize = 40;
 /// 后台轮询间隔。
 const POLL_INTERVAL_SECS: u64 = 300;
 
@@ -132,21 +136,52 @@ fn phone_endpoints() -> Vec<Endpoint> {
         let fwd = std::process::Command::new(&adb.exe)
             .args(["-s", &serial, "forward", &format!("tcp:{local_port}"), "tcp:5600"])
             .output();
-        if fwd.map(|o| o.status.success()).unwrap_or(false) {
-            let base = format!("http://127.0.0.1:{local_port}");
-            let alive = ureq::get(&format!("{base}/api/0/info"))
-                .timeout(Duration::from_secs(3))
-                .call()
-                .ok()
-                .and_then(|r| r.into_string().ok())
-                .and_then(|s| serde_json::from_str::<ServerInfo>(&s).ok())
-                .is_some();
-            if alive {
-                out.push(Endpoint { source: serial, base });
-            }
+        let forward_ok = fwd.map(|o| o.status.success()).unwrap_or(false);
+        let base = format!("http://127.0.0.1:{local_port}");
+        let probe = if forward_ok { probe_phone_aw(&base) } else { Ok(()) };
+        match phone_endpoint_result(&serial, local_port, forward_ok, probe) {
+            Ok(ep) => out.push(ep),
+            Err(msg) => send_event(AwEvent::Log(msg, "warn".into())),
         }
     }
     out
+}
+
+/// 探测手机内嵌 aw-server 是否应答。
+fn probe_phone_aw(base: &str) -> anyhow::Result<()> {
+    let body = ureq::get(&format!("{base}/api/0/info"))
+        .timeout(Duration::from_secs(3))
+        .call()?
+        .into_string()?;
+    serde_json::from_str::<ServerInfo>(&body)?;
+    Ok(())
+}
+
+/// 一台在线设备的探测结论：要么成为端点，要么给出一条能照着做的日志。
+///
+/// 抽成纯函数是因为这里以前是**静默跳过**：手机没打开 ActivityWatch 时它的内嵌
+/// 服务器根本不监听（`startServerTask` 只在 MainActivity.onCreate 调用），探测失败
+/// 后设备直接不入列，界面上和日志里一个字都没有，看起来就像「手机 AW 没数据」。
+fn phone_endpoint_result(
+    serial: &str,
+    local_port: u16,
+    forward_ok: bool,
+    probe: anyhow::Result<()>,
+) -> Result<Endpoint, String> {
+    if !forward_ok {
+        return Err(format!(
+            "ActivityWatch（{serial}）：adb 端口转发 tcp:{local_port} → 手机 5600 建立失败，本轮跳过"
+        ));
+    }
+    if let Err(e) = probe {
+        return Err(format!(
+            "ActivityWatch（{serial}）：手机 5600 没应答（{e}）。请在手机上打开 ActivityWatch——它的内嵌服务器只在主界面启动后才监听"
+        ));
+    }
+    Ok(Endpoint {
+        source: serial.to_string(),
+        base: format!("http://127.0.0.1:{local_port}"),
+    })
 }
 
 /// `adb devices` → 处于 `device` 状态的序列号列表。
@@ -333,10 +368,23 @@ fn pull_all_inner() {
 /// 拉单个端点：buckets → 每个 currentwindow 桶按游标增量聚合。
 fn pull_endpoint(ep: &Endpoint) -> anyhow::Result<(Vec<AppUsage>, Vec<AwCursor>)> {
     let buckets = fetch_buckets(&ep.base)?;
-    // AFK 区间（本端点内所有 afkstatus 桶，用于裁剪窗口事件）
+    let lookback_ms = FIRST_PULL_LOOKBACK_DAYS * 86_400_000;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let too_old = |ev: &RawEvent| {
+        parse_iso_ms(&ev.timestamp)
+            .map(|t| now_ms - t > lookback_ms)
+            .unwrap_or(false)
+    };
+
+    // AFK 区间（本端点内所有 afkstatus 桶，用于裁剪窗口事件）。
+    // 口径必须和窗口事件一样翻到底：只取最新一页会让 older 的 AFK 段缺席，
+    // 那段时间的窗口事件就裁不掉，使用时长被高估。
     let mut afk: Vec<Interval> = Vec::new();
     for b in buckets.iter().filter(|b| b.kind == "afkstatus") {
-        if let Ok(events) = fetch_events(&ep.base, &b.id, EVENTS_LIMIT) {
+        if let Ok((events, _)) = fetch_events_back_to(&ep.base, &b.id, &too_old) {
             for ev in events {
                 if ev.status() == "afk" {
                     let start = parse_iso_ms(&ev.timestamp).unwrap_or(0);
@@ -349,17 +397,9 @@ fn pull_endpoint(ep: &Endpoint) -> anyhow::Result<(Vec<AppUsage>, Vec<AwCursor>)
         }
     }
 
-    let lookback_ms = FIRST_PULL_LOOKBACK_DAYS * 86_400_000;
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-
     let mut rows: Vec<AppUsage> = Vec::new();
     let mut cursors: Vec<AwCursor> = Vec::new();
     for b in buckets.iter().filter(|b| b.kind == "currentwindow") {
-        let events = fetch_events(&ep.base, &b.id, EVENTS_LIMIT)?;
-        let last_id = events.iter().map(|e| e.id).max().unwrap_or(0);
         let cursor = CURSOR_HINT
             .lock()
             .unwrap()
@@ -367,6 +407,29 @@ fn pull_endpoint(ep: &Endpoint) -> anyhow::Result<(Vec<AppUsage>, Vec<AwCursor>)
             .find(|c| c.bucket == bucket_key(&ep.source, &b.id))
             .map(|c| c.last_id)
             .unwrap_or(0);
+        // 翻到「上次游标」或「回溯边界」为止，而不是只读最新一页。
+        let (events, complete) = fetch_events_back_to(&ep.base, &b.id, &|ev: &RawEvent| {
+            if cursor > 0 {
+                ev.id <= cursor
+            } else {
+                too_old(ev)
+            }
+        })?;
+        // 读回来的是从最新往下的连续一段，所以游标推到本段最大 id 不会漏掉中间的事件；
+        // 撞页数上限时这段之外的老事件确实没读到，必须说出来而不是假装同步完了。
+        let last_id = events.iter().map(|e| e.id).max().unwrap_or(cursor);
+        if !complete {
+            send_event(AwEvent::Log(
+                format!(
+                    "ActivityWatch（{}，桶 {}）：事件超出 {} 页上限，本轮只读回最近 {} 条，更早的没读到就被游标跳过了",
+                    ep.source,
+                    b.id,
+                    MAX_EVENT_PAGES,
+                    events.len()
+                ),
+                "warn".into(),
+            ));
+        }
         // 聚合时按 (本地日, app) 分桶；跨天的事件按其开始时间所在那天计
         let mut acc: HashMap<(i64, String), i64> = HashMap::new();
         for ev in &events {
@@ -431,11 +494,96 @@ fn fetch_buckets(base: &str) -> anyhow::Result<Vec<Bucket>> {
     Ok(map.into_values().collect())
 }
 
-fn fetch_events(base: &str, bucket: &str, limit: usize) -> anyhow::Result<Vec<RawEvent>> {
-    let url = format!("{base}/api/0/buckets/{bucket}/events?limit={limit}");
+/// 取一页事件。`end` 是**闭区间**上界（实测 aw-server-rust v0.14：传某条的
+/// timestamp，那条自己也会回来），原样透传服务器给的时间串以保住亚毫秒精度，
+/// 只把 `+` 转义掉——时区偏移里的 `+` 在 query 里会被解成空格。
+fn events_url(base: &str, bucket: &str, limit: usize, end: Option<&str>) -> String {
+    let mut url = format!("{base}/api/0/buckets/{bucket}/events?limit={limit}");
+    if let Some(end) = end {
+        url.push_str("&end=");
+        url.push_str(&end.replace('+', "%2B"));
+    }
+    url
+}
+
+fn fetch_events_page(
+    base: &str,
+    bucket: &str,
+    limit: usize,
+    end: Option<&str>,
+) -> anyhow::Result<Vec<RawEvent>> {
+    let url = events_url(base, bucket, limit, end);
     let resp = ureq::get(&url).timeout(Duration::from_secs(15)).call()?;
     let body = resp.into_string()?;
     Ok(serde_json::from_str(&body)?)
+}
+
+/// 从最新往回翻页，直到 `reached` 命中（游标 / 回溯边界）或桶读空。
+/// 返回 `(事件, 是否读全)`；`false` 表示撞了页数上限或翻不动了，调用方要出日志。
+///
+/// 为什么不能「一页 limit 拉倒」：limit 只截最新的一页，而游标会推到这一页的
+/// max id，页外的老事件以后永远满足 `id <= cursor`，再也拉不回来。
+/// 为什么要按 id 去重：`end` 是闭区间，且同一毫秒可能并列多条事件（实测手机桶
+/// 有 532 个重复 timestamp），下一页会把上一页尾部的同毫秒兄弟再带回来；
+/// 靠 `end - 1ms` 跳过则会把这些兄弟永久丢掉。
+fn collect_pages<F>(
+    mut fetch: F,
+    reached: &dyn Fn(&RawEvent) -> bool,
+    page_size: usize,
+    max_pages: usize,
+) -> anyhow::Result<(Vec<RawEvent>, bool)>
+where
+    F: FnMut(Option<&str>) -> anyhow::Result<Vec<RawEvent>>,
+{
+    let mut out: Vec<RawEvent> = Vec::new();
+    let mut seen: HashSet<i64> = HashSet::new();
+    let mut end: Option<String> = None;
+    for _ in 0..max_pages {
+        let page = fetch(end.as_deref())?;
+        if page.is_empty() {
+            return Ok((out, true));
+        }
+        let full = page.len() >= page_size;
+        // 不假设服务器一定按时间倒序，自己取本页最旧的时间戳当下一页上界。
+        let oldest = page
+            .iter()
+            .filter_map(|e| parse_iso_ms(&e.timestamp).map(|t| (t, e.timestamp.clone())))
+            .min_by_key(|(t, _)| *t)
+            .map(|(_, ts)| ts);
+        let mut fresh = 0usize;
+        let mut hit = false;
+        for ev in page {
+            if reached(&ev) {
+                hit = true;
+            }
+            if seen.insert(ev.id) {
+                fresh += 1;
+                out.push(ev);
+            }
+        }
+        if hit || !full {
+            return Ok((out, true));
+        }
+        match oldest {
+            // 整页都是见过的 id：同毫秒事件数超过一页，翻不动了，别死循环。
+            Some(ts) if fresh > 0 => end = Some(ts),
+            _ => return Ok((out, false)),
+        }
+    }
+    Ok((out, false))
+}
+
+fn fetch_events_back_to(
+    base: &str,
+    bucket: &str,
+    reached: &dyn Fn(&RawEvent) -> bool,
+) -> anyhow::Result<(Vec<RawEvent>, bool)> {
+    collect_pages(
+        |end| fetch_events_page(base, bucket, EVENTS_PAGE_SIZE, end),
+        reached,
+        EVENTS_PAGE_SIZE,
+        MAX_EVENT_PAGES,
+    )
 }
 
 // ---- 主线程侧：事件 → 模型 ----
@@ -530,5 +678,326 @@ mod tests {
             })
             .collect();
         assert_eq!(got, vec!["***REMOVED***".to_string()]);
+    }
+
+    #[test]
+    fn phone_endpoint_ok_when_probe_answers() {
+        let ep = phone_endpoint_result("SERIAL9", 35600, true, Ok(())).unwrap();
+        assert_eq!(ep.source, "SERIAL9");
+        assert_eq!(ep.base, "http://127.0.0.1:35600");
+    }
+
+    #[test]
+    fn phone_probe_failure_is_logged_with_an_actionable_reason() {
+        // 以前这里是静默跳过：手机没打开 AW → 服务器不监听 → 设备不入列 → 日志里一个字都没有。
+        let err = phone_endpoint_result(
+            "SERIAL9",
+            35600,
+            true,
+            Err(anyhow::anyhow!("connection refused")),
+        )
+        .unwrap_err();
+        assert!(err.contains("SERIAL9"), "要点名是哪台设备：{err}");
+        assert!(err.contains("打开 ActivityWatch"), "要给出能照着做的动作：{err}");
+        assert!(err.contains("connection refused"), "要带上原始原因：{err}");
+    }
+
+    #[test]
+    fn phone_forward_failure_is_logged_and_probe_is_not_consulted() {
+        // 转发就没建起来时，探测结果无关紧要（调用方传 Ok），仍必须出一条带端口号的日志。
+        let err = phone_endpoint_result("SERIAL9", 35601, false, Ok(())).unwrap_err();
+        assert!(err.contains("SERIAL9"), "{err}");
+        assert!(err.contains("35601"), "要带上本机转发端口：{err}");
+        assert!(err.contains("5600"), "要带上手机侧端口：{err}");
+        assert!(!err.contains("打开 ActivityWatch"), "转发失败不该让用户去开 App：{err}");
+    }
+
+    // ---- 分页取事件：真机实测暴露的丢数据缺陷 ----
+    //
+    // 手机桶 50688 条事件、近 30 天 11147 条，旧代码一页 limit=5000 拉倒，
+    // 游标却推到这一页的 max id：页外的 185 行 / 5 整天 / 58394 秒永久拉不回来。
+    // 下面这个假服务器照 aw-server-rust v0.14 的实测契约实现：
+    // 按时间倒序、`end` 闭区间（传某条的 ts，那条自己也回来）、`limit` 截最新一页。
+
+    fn iso_at(day: i64, sec: i64, ms: i64) -> String {
+        format!(
+            "{}T{:02}:{:02}:{:02}.{:03}Z",
+            crate::model::epoch_day_to_iso(day),
+            sec / 3600,
+            (sec % 3600) / 60,
+            sec % 60,
+            ms
+        )
+    }
+
+    fn raw(id: i64, ts: &str) -> RawEvent {
+        RawEvent {
+            id,
+            timestamp: ts.to_string(),
+            duration: 1.0,
+            data: serde_json::json!({"app": "X"}),
+        }
+    }
+
+    /// store 必须按时间倒序（和真服务器一致）。这条前提由夹具自己保证：
+    /// 第一版 tie 夹具把 id5 排在了比它旧的 id6 后面，红的是夹具不是实现。
+    fn fake_page(store: &[(i64, String)], end: Option<&str>, limit: usize) -> Vec<RawEvent> {
+        debug_assert!(
+            store.windows(2).all(|w| w[0].1 >= w[1].1),
+            "假服务器的 store 必须按时间倒序"
+        );
+        let bound = end.and_then(parse_iso_ms);
+        store
+            .iter()
+            .filter(|(_, ts)| match bound {
+                Some(b) => parse_iso_ms(ts).map(|t| t <= b).unwrap_or(true),
+                None => true,
+            })
+            .take(limit)
+            .map(|(id, ts)| raw(*id, ts))
+            .collect()
+    }
+
+    fn ids(events: &[RawEvent]) -> Vec<i64> {
+        let mut v: Vec<i64> = events.iter().map(|e| e.id).collect();
+        v.sort_unstable();
+        v
+    }
+
+    #[test]
+    fn paging_reads_every_event_back_to_the_cursor() {
+        // 12 条事件、每页 5 条、游标停在 4：必须读回 5..=12 共 8 条，而不是最新 5 条。
+        let day = crate::model::ymd_to_epoch_day(2026, 11, 9);
+        let store: Vec<(i64, String)> = (1..=12)
+            .rev()
+            .map(|id| (id, iso_at(day, id * 60, 0)))
+            .collect();
+        let mut ends: Vec<Option<String>> = Vec::new();
+        let (events, complete) = collect_pages(
+            |end| {
+                ends.push(end.map(|s| s.to_string()));
+                Ok(fake_page(&store, end, 5))
+            },
+            &|ev: &RawEvent| ev.id <= 4,
+            5,
+            40,
+        )
+        .unwrap();
+        assert!(complete, "读到游标了就该算读全");
+        // collect_pages 负责「读回到边界」，边界那条本身也会带回来；
+        // 丢弃 id <= cursor 是 pull_endpoint 聚合循环的活，不在这一层。
+        let got = ids(&events);
+        for id in 5..=12 {
+            assert!(got.contains(&id), "游标之后的事件一条都不能少，缺了 {id}：{got:?}");
+        }
+        assert_eq!(got.first().copied(), Some(4), "要一直翻到游标那条为止");
+        assert_eq!(got.len(), 9, "不许有重复 id：{got:?}");
+        assert!(ends.len() >= 2, "一页装不下就必须翻第二页：{ends:?}");
+        assert!(ends[0].is_none(), "第一页不带 end，从最新开始");
+    }
+
+    #[test]
+    fn first_pull_pages_back_to_the_lookback_boundary() {
+        // 40 天的事件、每页 5 条、回溯 30 天：要翻过边界才算读全，
+        // 但不能把 40 天整库都吞下来。
+        let today = crate::model::ymd_to_epoch_day(2026, 11, 9);
+        let now_ms = parse_iso_ms(&iso_at(today, 12 * 3600, 0)).unwrap();
+        let lookback_ms = 30 * 86_400_000;
+        let store: Vec<(i64, String)> = (0..40)
+            .map(|i| {
+                let day = today - i;
+                (1000 - i, iso_at(day, 12 * 3600, 0))
+            })
+            .collect();
+        let mut calls = 0usize;
+        let (events, complete) = collect_pages(
+            |end| {
+                calls += 1;
+                Ok(fake_page(&store, end, 5))
+            },
+            &|ev: &RawEvent| {
+                parse_iso_ms(&ev.timestamp)
+                    .map(|t| now_ms - t > lookback_ms)
+                    .unwrap_or(false)
+            },
+            5,
+            40,
+        )
+        .unwrap();
+        assert!(complete);
+        let oldest = events
+            .iter()
+            .filter_map(|e| parse_iso_ms(&e.timestamp))
+            .min()
+            .unwrap();
+        assert!(
+            now_ms - oldest > lookback_ms,
+            "必须翻过回溯边界，否则边界那几天就是静默丢的"
+        );
+        assert!(events.len() < 40, "不该把整库 40 天都读下来：{}", events.len());
+        assert!(calls >= 7, "30 天 × 每天 1 条 / 每页 5 条，至少 7 页：{calls}");
+    }
+
+    #[test]
+    fn same_millisecond_siblings_survive_the_inclusive_end_bound() {
+        // 8/7/6 三条同一个毫秒，页大小 4：第一页只带到 8、7，
+        // 第二页用闭区间 end 会把 8、7 再带回来，同时补上 6。
+        // 减 1ms 跳过会丢 6；不去重会把 8、7 累计两次。
+        let day = crate::model::ymd_to_epoch_day(2026, 11, 9);
+        let tie = iso_at(day, 3 * 3600, 500);
+        let store = vec![
+            (10, iso_at(day, 5 * 3600, 0)),
+            (9, iso_at(day, 4 * 3600, 0)),
+            (8, tie.clone()),
+            (7, tie.clone()),
+            (6, tie.clone()),
+            (5, iso_at(day, 2 * 3600, 0)),
+            (4, iso_at(day, 3600, 0)),
+        ];
+        let (events, complete) =
+            collect_pages(|end| Ok(fake_page(&store, end, 4)), &|ev| ev.id <= 4, 4, 40)
+                .unwrap();
+        assert!(complete);
+        let got = ids(&events);
+        let mut want = vec![4, 5, 6, 7, 8, 9, 10];
+        want.sort_unstable();
+        assert_eq!(got, want, "同毫秒的兄弟一条都不能少，也一条都不能重");
+        assert_eq!(
+            events.len(),
+            got.len(),
+            "返回里不许有重复 id（merge 是累加，重复就是双计）"
+        );
+    }
+
+    #[test]
+    fn page_cap_reports_incomplete_instead_of_silently_truncating() {
+        // 无限流：每页都是满页且全是新 id，撞 max_pages 必须报 false，
+        // 调用方据此出 warn，而不是假装同步完了。
+        let day = crate::model::ymd_to_epoch_day(2026, 11, 9);
+        let mut next = 10_000i64;
+        let (events, complete) = collect_pages(
+            |_| {
+                let page = (0..2)
+                    .map(|_| {
+                        next -= 1;
+                        raw(next, &iso_at(day, 3600, 0))
+                    })
+                    .collect();
+                Ok(page)
+            },
+            &|_| false,
+            2,
+            3,
+        )
+        .unwrap();
+        assert!(!complete, "撞页数上限必须报读不全");
+        assert_eq!(events.len(), 6, "3 页 × 2 条");
+    }
+
+    #[test]
+    fn stalled_page_reports_incomplete_and_does_not_duplicate() {
+        // 同毫秒事件数超过一页时 end 推不动，第二页全是见过的 id：
+        // 必须停下来报 false，不能死循环，也不能把重复 id 塞进结果。
+        let day = crate::model::ymd_to_epoch_day(2026, 11, 9);
+        let tie = iso_at(day, 3600, 0);
+        let store = vec![(3, tie.clone()), (2, tie.clone()), (1, tie)];
+        let mut calls = 0usize;
+        let (events, complete) = collect_pages(
+            |end| {
+                calls += 1;
+                Ok(fake_page(&store, end, 2))
+            },
+            &|_| false,
+            2,
+            40,
+        )
+        .unwrap();
+        assert!(!complete);
+        assert_eq!(calls, 2, "翻不动就该立刻停，别耗满 40 页");
+        assert_eq!(ids(&events), vec![2, 3]);
+    }
+
+    #[test]
+    fn events_url_keeps_submillisecond_precision_and_escapes_plus() {
+        assert_eq!(
+            events_url("http://h:1", "b", 5000, None),
+            "http://h:1/api/0/buckets/b/events?limit=5000"
+        );
+        // 服务器给的时间串原样透传（微秒精度不能丢），只转义时区里的 `+`。
+        assert_eq!(
+            events_url("http://h:1", "b", 5000, Some("2026-11-09T07:30:30.255123+00:00")),
+            "http://h:1/api/0/buckets/b/events?limit=5000&end=2026-11-09T07:30:30.255123%2B00:00"
+        );
+    }
+
+    /// 真机取证门（默认 ignore，只手动跑）：
+    /// `AW_PROBE_BASE=http://127.0.0.1:35600 cargo test --offline real_device -- --ignored --nocapture`
+    ///
+    /// 跑的是**真代码** `fetch_events_back_to` / `pull_endpoint`，打的是真手机内嵌
+    /// aw-server（经 adb forward）。只读不写：AW_TX 在测试进程里是 None，
+    /// CURSOR_HINT 显式清空，所以既不推进真游标也不往 hub 的 state.json 落一行。
+    ///
+    /// 硬门是「分页读回的近 30 天事件数 == 服务器自己说的近 30 天事件数」。
+    /// 这正是 EVENTS_LIMIT=5000 截断缺陷的签名：旧代码这条必红（11147 vs 5000）。
+    #[test]
+    #[ignore = "需要真机 adb forward；只读不写"]
+    fn real_device_paged_pull_covers_the_whole_lookback_window() {
+        let Ok(base) = std::env::var("AW_PROBE_BASE") else {
+            eprintln!("跳过：未设 AW_PROBE_BASE");
+            return;
+        };
+        CURSOR_HINT.lock().unwrap().clear();
+        let buckets = fetch_buckets(&base).expect("手机 aw-server 要在线（先在手机上打开 ActivityWatch）");
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let lookback_ms = FIRST_PULL_LOOKBACK_DAYS * 86_400_000;
+        let in_window = |ev: &RawEvent| {
+            parse_iso_ms(&ev.timestamp)
+                .map(|t| now_ms - t <= lookback_ms)
+                .unwrap_or(false)
+        };
+        let too_old = |ev: &RawEvent| !in_window(ev);
+
+        let mut checked = 0;
+        for b in buckets.iter().filter(|b| b.kind == "currentwindow") {
+            // 真值：一次要全量。aw-server-rust 的 limit 是 i64，`-1` 才是「不限」，
+            // 所以这里不走 events_url（它的 limit 是 usize）。
+            let url = format!("{base}/api/0/buckets/{}/events?limit=-1", b.id);
+            let body = ureq::get(&url)
+                .timeout(Duration::from_secs(60))
+                .call()
+                .expect("全量取回")
+                .into_string()
+                .unwrap();
+            let all: Vec<RawEvent> = serde_json::from_str(&body).unwrap();
+            let truth = all.iter().filter(|e| in_window(e)).count();
+            let (paged, complete) =
+                fetch_events_back_to(&base, &b.id, &too_old).expect("分页取回");
+            let got = paged.iter().filter(|e| in_window(e)).count();
+            eprintln!(
+                "[真机] 桶 {}：全库 {} 条，近 {} 天真值 {} 条，分页读回 {} 条（窗口内 {}），complete={}",
+                b.id, all.len(), FIRST_PULL_LOOKBACK_DAYS, truth, paged.len(), got, complete
+            );
+            assert!(complete, "没撞页数上限就该读全");
+            assert_eq!(got, truth, "分页读回的近 30 天事件数必须等于服务器真值，少一条就是永久丢");
+            assert!(truth > 0, "夹具自证：窗口里本来得有数据，否则这条门是空跑");
+            checked += 1;
+        }
+        assert!(checked > 0, "手机得有 currentwindow 桶");
+
+        // 真聚合路径也跑一遍，只打印不落盘。
+        let ep = Endpoint { source: "probe".into(), base: base.clone() };
+        let (rows, cursors) = pull_endpoint(&ep).expect("pull_endpoint");
+        let days: std::collections::HashSet<i64> = rows.iter().map(|r| r.day).collect();
+        let secs: i64 = rows.iter().map(|r| r.active_sec).sum();
+        eprintln!(
+            "[真机] pull_endpoint：{} 行 / {} 天 / {} 秒（{}）；游标 {:?}",
+            rows.len(), days.len(), secs,
+            AppUsage::duration_label(secs),
+            cursors.iter().map(|c| (&c.bucket, c.last_id)).collect::<Vec<_>>()
+        );
+        assert!(!rows.is_empty(), "窗口里有事件就该聚合出行");
     }
 }

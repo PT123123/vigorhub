@@ -1,0 +1,9 @@
+11-09 12:26:37.250  1953 12220 D MediaFocusControlExtImpl: onUidFrozenChanged success + uid = 10354, frozen = true
+11-09 12:26:47.274  1953  3256 D MediaFocusControlExtImpl: onUidFrozenChanged success + uid = 10366, frozen = true
+11-09 12:27:01.287  1953 12220 D MediaFocusControlExtImpl: onUidFrozenChanged success + uid = 10502, frozen = true
+11-09 12:27:32.007  1953 27296 D MediaFocusControlExtImpl: onUidFrozenChanged success + uid = 10377, frozen = false
+11-09 12:27:37.042  1953  3256 D MediaFocusControlExtImpl: onUidFrozenChanged success + uid = 10377, frozen = true
+11-09 12:27:38.070  1953 12220 D MediaFocusControlExtImpl: onUidFrozenChanged success + uid = 10502, frozen = false
+11-09 12:27:41.080  1953  3256 D MediaFocusControlExtImpl: onUidFrozenChanged success + uid = 10502, frozen = true
+11-09 12:28:38.519  1953 27296 D MediaFocusControlExtImpl: onUidFrozenChanged success + uid = 10502, frozen = false
+11-09 12:28:41.529  1953 31010 D MediaFocusControlExtImpl: onUidFrozenChanged success + uid = 10502, frozen = true

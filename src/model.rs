@@ -218,16 +218,30 @@ pub struct LogEntry {
     pub msg: String,
 }
 
-/// 局域网中发现的设备（手机端手环 / gymbuddy 应用）。
+/// 局域网中发现的设备（手环保姆 / gymbuddy / aw-qtui 的 ActivityWatch 伴随服务）。
 /// 属于运行时状态，不随 state.json 持久化（IP 会变）。
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Peer {
     pub alias: String,
     pub fingerprint: String,
-    pub device_type: String, // "phone" 等
+    pub device_type: String, // "phone" | "aw" | "desktop"
     pub ip: String,
     pub port: u16,
     pub last_seen: i64, // 最近发现时间（Unix 秒）
+}
+
+impl Peer {
+    /// 设备列表里那一列的人话标签。协议值（`phone` / `aw`）只活在报文和
+    /// `device_type` 字段里，界面上直接打印它用户看不懂这是什么东西。
+    /// 未知类型原样返回：以后局域网里加了新种类，至少还能看见它自称什么。
+    pub fn device_type_label(&self) -> &str {
+        match self.device_type.as_str() {
+            "phone" => "手机",
+            "aw" => "电脑使用",
+            "desktop" => "健康运动",
+            other => other,
+        }
+    }
 }
 
 /// 应用全局状态（GPUI Model）。UI 读取它来渲染，后台同步线程更新它。
@@ -898,6 +912,23 @@ mod tests {
         // 游标不能被旧值倒退
         m.merge_usage(vec![], vec![AwCursor { bucket: "b1".into(), last_id: 5 }]);
         assert_eq!(m.aw_cursors[0].last_id, 12);
+    }
+
+    #[test]
+    fn peer_device_type_label_is_human_readable_and_keeps_unknown_types() {
+        let mk = |t: &str| Peer {
+            alias: "对端".into(),
+            fingerprint: "fp".into(),
+            device_type: t.into(),
+            ip: "127.0.0.1".into(),
+            port: 18765,
+            last_seen: 0,
+        };
+        assert_eq!(mk("phone").device_type_label(), "手机");
+        assert_eq!(mk("aw").device_type_label(), "电脑使用");
+        assert_eq!(mk("desktop").device_type_label(), "健康运动");
+        // 以后局域网里加了新种类，界面上至少还能看见它自称什么，而不是空白。
+        assert_eq!(mk("watch").device_type_label(), "watch");
     }
 
     #[test]

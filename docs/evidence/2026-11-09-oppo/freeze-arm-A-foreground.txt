@@ -1,0 +1,12 @@
+ARM A: gymbuddy 前台
+Starting: Intent { cmp=com.pt123123.gymbuddy/.NativeHomeActivity }
+Warning: Activity not started, intent has been delivered to currently running top-most instance.
+--- curl /info ---
+{"alias":"健身搭档","device_type":"phone","port":39181,"protocol":"http","fingerprint":"***REMOVED***"}
+HTTP=200 bytes=110 err=
+--- dumpsys wifi locks ---
+Multicast Locks held:
+    Multicaster{mdns-android uid=10095}
+    Multicaster{gymbuddy-lan-sync uid=10596}
+
+（原输出后面的 WifiScoreCard base64 网络历史 blob 与本次验证无关，已删）

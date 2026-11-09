@@ -1,0 +1,74 @@
+# 手机 ActivityWatch 分页修复：control / mutant / 真机门
+
+日期：2026-11-09
+被测代码：`src/aw.rs`（`sha256 247b78cd0a2fd347b2d7804b92f13bd4fa96ae50f1207d5fcea8952331963da0`）
+真机：小米手机 B，serial `***REMOVED***`，adb forward `tcp:35600 → tcp:5600`
+
+## 缺陷
+
+`const EVENTS_LIMIT: usize = 5000` 的注释写的是「每个桶单次拉取的事件上限」，
+但 aw-server 的 `limit` 只截**最新的一页**。手机 `aw-watcher-android-test` 桶有
+50688 条事件，近 30 天 11147 条，而代码只读最新 5000 条，随后把游标推到
+`events.iter().map(|e| e.id).max()`——页外的老事件以后永远满足 `ev.id <= cursor`，
+再也拉不回来。
+
+对账（手机全库当真理，30 天口径、不裁 AFK）：
+
+| 项 | 手机真值 | hub 实得 | 差 |
+| --- | --- | --- | --- |
+| 行数 | 441 | 256 | **缺 185** |
+| 天数 | 28 | 23 | **缺 5 天**（epochDay 20736–20740） |
+| 秒数 | 258712 | 200318 | **缺 58394（16.2 小时）** |
+| 共有键 | — | — | 相等 245 / 偏少 11 / 偏多 0 |
+
+## 修法
+
+- 按 `end` 往回翻页，一直翻到游标（增量）或回溯边界（首轮 30 天）；
+  `end` 是**实测确认的闭区间**（aw-server-rust v0.14：传某条的 timestamp，那条自己也回来）。
+- 同毫秒并列事件按 id 去重。实测手机桶有 532 个重复 timestamp，最多 3 条并列；
+  用 `end - 1ms` 跳过会把这些兄弟永久丢掉，不去重则会把它们累加两次（merge 是累加）。
+- 撞页数上限（40 页 = 20 万条）或翻不动时返回 `complete=false`，调用方出一条 warn，
+  点名来源、桶、读回条数——不静默当成同步完了。
+- AFK 桶用同一套翻页，否则更早的 AFK 段缺席会让对应时段的窗口事件裁不掉、时长被高估。
+
+## 门
+
+| 臂 | 动作 | 结果 |
+| --- | --- | --- |
+| control | 逐字节相同的副本 | **84 passed / 0 failed** → GREEN |
+| mutant-single-page | `for _ in 0..max_pages` → `for _ in 0..1` | **79/5** → RED 在预期 5 条 |
+| mutant-no-dedupe | `if seen.insert(ev.id)` → `if true \|\| seen.insert(ev.id)` | **80/4** → RED，tie 用例报 `[4,5,5,6,7,7,8,8,9,10]` 双计签名 |
+| 真机（修好的代码） | `AW_PROBE_BASE=http://127.0.0.1:35600 cargo test real_device -- --ignored` | GREEN：真值 11147 / 分页窗口内 11147，`pull_endpoint` 394 行 / 28 天 / 258527 秒 |
+| 真机 mutant | 同一台手机、同一个单页 mutant | RED：窗口内 5000，`complete=false`，断言「没撞页数上限就该读全」 |
+
+失败用例名（两臂都红在这 4 条，单页臂多一条 `page_cap_…`）：
+
+```
+aw::tests::first_pull_pages_back_to_the_lookback_boundary
+aw::tests::page_cap_reports_incomplete_instead_of_silently_truncating
+aw::tests::paging_reads_every_event_back_to_the_cursor
+aw::tests::same_millisecond_siblings_survive_the_inclusive_end_bound
+aw::tests::stalled_page_reports_incomplete_and_does_not_duplicate
+```
+
+真机门默认 `#[ignore]`，只读不写：`AW_TX` 在测试进程里是 `None`，`CURSOR_HINT`
+显式清空，所以既不推进真游标也不往 hub 的 `state.json` 落一行。
+它还带一条夹具自证 `assert!(truth > 0)`——窗口里本来没数据的话这条门算空跑。
+
+## 我自己踩的两个坑（都不是实现的问题）
+
+1. **第一版 tie 夹具乱序**：`store` 要求按时间倒序（假服务器照真服务器契约实现），
+   我把 id5（02:00）排在了 id6（01:00）后面，于是 id5 永远取不到、红在缺 5。
+   现在 `fake_page` 里加了 `debug_assert!` 强制这条前提。
+2. **共享 `CARGO_TARGET_DIR` 造成假红**：gate 臂和真仓库共用 `target/`，
+   mutant 的源文件 mtime 比真仓库的新，cargo 认指纹没变就直接跑了 mutant 的二进制，
+   真仓库 `cargo test` 一度报 79/5。`cargo clean -p health-motion` 后重跑才是真的 84/0。
+   证据：修复前那次真仓库运行**没有** `Compiling health-motion` 行；
+   五个臂的日志各自都有 `Compiling health-motion (<自己的路径>)`，那几轮作数。
+
+## 还没做
+
+修好的代码**没装机**。运行中的仍是 `C:\workshop\health-motion-0.1.4\health-motion.exe`
+（PID 170400）旧构建，已丢的 185 行不会自己回来。装机后要恢复这部分历史，
+必须同时清掉 `***REMOVED***|aw-watcher-android-test` 的游标和 hub 里该来源的
+`usage` 行再重拉——只清游标会双计（`merge_usage` 是累加）。

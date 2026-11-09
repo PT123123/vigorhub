@@ -24,7 +24,7 @@
 - 🌙 深色主题：配色集中在 `src/ui/theme.rs`，Windows 原生标题栏也强制沉浸暗色
 - 🎨 自带应用图标：exe / 任务栏 / 托盘 / 侧边栏共用同一套「心电波形」图案
 - 🛠️ 提供 `just` 任务（`build` / `run` / `clean` / `test` / `icon` / `release` / `bump-version` / `deploy-workshop` / `run-workshop`），部署到版本化目录 `C:\workshop\health-motion-<版本>`
-- 🧪 内置 62 个单元测试覆盖数据解析、去重合并、来源标注、端口顺延、自动同步、图表聚合与 ActivityWatch 接入逻辑
+- 🧪 内置 84 个单元测试覆盖数据解析、去重合并、来源标注、端口顺延、自动同步、图表聚合、ActivityWatch 接入与事件分页翻页逻辑
 
 ---
 
@@ -65,7 +65,16 @@
    │                                        │
    │  ① 推送：POST /api/health-motion/v1/push ─▶  桌面接收 Snapshot → 归并
    │  ② 拉取：桌面 GET /api/health-motion/v1/snapshot ◀── 手机响应 Snapshot
+
+aw-qtui (ActivityWatch 伴随服务，可能就在本机，也可能是局域网里另一台主机)
+   │  同一个组播组、同一套端点，device_type="aw"
+   │  ── 宣告 ──▶ 桌面发现并每 60 秒 GET /snapshot（全量使用聚合）
+   │  ── POST /push ──▶ 桌面（原有推送链路，报本次触达的那几天）
 ```
+
+> **本机传输也走局域网那套代码。** aw-qtui 的对等服务监听 `0.0.0.0` + 系统分配端口，
+> 宣告里报实际端口，代码里没有一处把目标写死成 `127.0.0.1`。桌面从回环拉本机、
+> 从局域网拉另一台 AW 主机，走的是完全相同的发现与拉取路径；后续加主机不用改这里。
 
 - **角色 1 · 伴随服务器（Quire 式）**：桌面常驻监听本地 HTTP 端口（默认 `18765`）。手机发现桌面后，把数据快照 `POST /api/health-motion/v1/push` 推过来，桌面解析后归并进本地模型。
 - **角色 2 · 发现 + 拉取客户端（LocalSend 式）**：桌面通过 UDP 组播 `224.0.0.167:53317` 广播自身并监听局域网内的手机宣告；用户在「局域网」标签页点击「拉取」，桌面主动向手机暴露的 `GET /api/health-motion/v1/snapshot` 拉取。
@@ -79,9 +88,23 @@
 
 | 方法 | 路径 | 用途 | 手机 / 桌面 |
 | --- | --- | --- | --- |
-| `GET` | `/api/health-motion/v1/info` | 返回自身 `DeviceInfo`（alias / device_type=`phone` / port / fingerprint） | 双方都实现 |
+| `GET` | `/api/health-motion/v1/info` | 返回自身 `DeviceInfo`（alias / device_type / port / fingerprint） | 双方都实现 |
 | `POST` | `/api/health-motion/v1/push` | 接收对方推送的 `Snapshot` JSON，应答 `{"ok":true}` | 桌面实现（收推送） |
-| `GET` | `/api/health-motion/v1/snapshot` | 返回本机 `Snapshot` JSON（供对方「拉取」） | 手机实现（被拉取） |
+| `GET` | `/api/health-motion/v1/snapshot` | 返回本机 `Snapshot` JSON（供对方「拉取」） | 手机 / AW 主机实现（被拉取） |
+
+`DeviceInfo.device_type` 决定桌面端怎么对待一条宣告（`lan.rs::peer_from_announce`）：
+
+| 值 | 谁 | 桌面端行为 |
+| --- | --- | --- |
+| `phone` | 手环保姆 / gymbuddy | 发现为对端，自动拉 `/snapshot` |
+| `aw` | aw-qtui 的 ActivityWatch 伴随服务 | 同上；界面上显示「电脑使用」 |
+| `desktop` | 另一台健康运动 hub | **整条丢掉**——它的 `/snapshot` 明确回 404 `ok:false`（桌面不对外提供快照），互拉只会刷屏失败 |
+
+指纹等于自身的宣告也丢掉（否则同机会把自己当成对端）。由此有一条**跨仓库硬契约**：
+hub 的指纹派生用 `health-motion|{主机名}|{用户名}`，aw-qtui 必须用 `aw-qtui|{主机名}|{用户名}`。
+两者常跑在同一台机器同一个用户下，命名空间若相同，指纹就相等，本机 AW 会被当成环回宣告丢掉，
+同机传输整条不通。两边各自钉了门（本仓库 `aw_fingerprint_namespace_differs_from_hub`，
+aw-qtui 自测里独立重算 hub 那一套再断言不相等），改一边必须同时改另一边。
 
 `Snapshot` 的请求 / 响应体（JSON）结构：
 
@@ -100,24 +123,60 @@
                      { "bpm": 76, "finished_at_millis": 5, "duration_sec": 20, "source": "phone_ppg", "quality": 87 } ],
     "device_name": "Mi Band",
     "device_mac":  "AA:BB:CC:DD:EE:FF"
+  },
+  "aw": {
+    "app_usage": [ { "day": 20400, "source": "desktop", "app": "Code", "active_sec": 3600 } ],
+    "cursors":   [ { "bucket": "aw-watcher-window_PC", "last_id": 201620 } ]
   }
 }
 ```
 
-- `gym` 与 `band` 任一可缺省（用 `#[serde(default)]` 处理），只推一种数据源也可以。
+- `gym` / `band` / `aw` **三块都各自可选**（`Option` + `#[serde(default)]`），只推一种数据源也可以。
 - 字段含义与「支持的数据结构」一节中 gymbuddy / 手环的字段一致；手机端按同样命名序列化即可无缝归并。
+- **`aw` 由桌面侧 aw-qtui 的 relay 推送**（不经手机）：`app_usage[]` 每条是「某天 × 某来源 × 某应用」的
+  全量累计，`active_sec` 单位是**秒**（`day` 为东八区 epochDay，`source` 固定 `"desktop"`），
+  `merge_usage_full` 按 `(day, source, app)` 替换而非累加，因此重复推送 / 重试不会把时长算重；
+  `cursors[]` 只作进度展示，不参与去重。手机 ActivityWatch 走 ADB 拉取，是另一条链路。
 - **`measures[].source` 是逐条来源**：`"band"` = 手环 BLE 测量，`"phone_ppg"` = 手机摄像头 + 闪光灯 PPG 测量；后者另有可选 `quality`（0–100 信号质量）。`model::Measure` 里这两个字段是 `Option` + `serde(default)`，旧版手机端不带它们也能解析，不会静默丢整批数据。UI 的「心率测量记录」列表按来源分色（蓝=手环 / 紫=手机闪光灯）。
 - 去重键从 `finished_at_millis` 改成 `finished_at_millis|source`：两条测量流恰好同一毫秒结束时不会互相吞掉。
 - 桌面端收到推送 / 拉取后，会调用与 WiFi ADB 同步完全相同的去重合并逻辑（`merge_gymbuddy` / `merge_shouhuan`），所以两种来源的数据会自然合并、不会重复。
 
-> **手机端接入现状**：手环应用（`shouhuan` 仓库）的 `relay/` 模块已按本契约实现 ——
-> 切到「局域网中转」模式即启动随机端口的 `/info` + `/snapshot`、每 2 秒组播宣告自身，
-> 并支持发现桌面后主动 POST 推送；gymbuddy 侧尚未接入。
-> 2026-11-07 已在真机（小米 ***REMOVED*** / Android 15，同 WiFi）完成**桌面端实跑的端到端验证**：
-> 双向组播发现、手机 `GET /info` + `GET /snapshot`、手机 `POST /push` → 桌面端
-> `state.json` 归并落盘全部成功；一次推送 51861 字节（46 晚睡眠 / 1195 条心率 / 1 条测量），
-> 设备名与 MAC 一并写入，字段名与 `ShouhuanData` 逐条对齐；连续推送两次条数不变（去重生效）。
-> 早期阶段曾先用临时 mock hub 单独核对过协议契约。
+> **手机端接入现状（2026-11-09 实测更新）**：契约两端都实现了，但「装上了就能同步」不成立，
+> 要逐台设备验过才算数。本轮验了两台：OPPO 手机 A / Android 16（发现问题）与
+> 小米手机 B / Android 15（修复后复验）。全过程与一手数字见
+> [docs/VERIFICATION.md](docs/VERIFICATION.md)，未修的问题按「谁能修」分组见
+> [docs/KNOWN-ISSUES.md](docs/KNOWN-ISSUES.md)。**两台机器不能互相背书。**
+>
+> - **gymbuddy（`lansync/`）：这台设备上通。** 冷启动自报随机端口，桌面 4 秒后发现并拉取；
+>   554 条训练 / 38 条笔记 / 0 条 HIIT / 4 条爬楼与手机快照逐项相等，554 个 `id` 全命中、
+>   语义差异 0（报出的 4 条 `weight` 差异是手机侧缺键、桌面侧序列化成 `null`，语义相同）；
+>   当天 8 次拉取 + 1 次推送之后条数一条没涨。上传方向从手机 shell 直接 GET 到 200，
+>   把 App 自己产出的 136461 字节快照 POST 回来得到 `{"ok":true}` 且条数不变。
+>   **缺的一格**：App 自己的 `LanSyncClient.push()` 还没在真机触发过（需要在 App 里记一条训练
+>   或点「立即同步」）；重放证明的是传输 + 解析 + 幂等归并，不是 App 级推送。
+> - **手环应用（`shouhuan` 的 `relay/`）：OPPO 上不通，根因已修，小米上复验通。**
+>   OPPO 那台中转模式停在「模拟中转」，不监听、不宣告、不触网，而界面上总开关还是开的。
+>   根因是 `RelayPrefs.kt` 的 `if (p[Keys.MODE] == "mock") MOCK else LAN`——「默认 LAN」只对
+>   **没存过这个键**的设备生效，早期跑过模拟中转的机器（该机 `firstInstallTime=2026-01-01`）
+>   升级多少次都原样继承 `"mock"`。
+>   **已修**：加 `relay_schema_version` + 一条 `DataMigration`，版本键落后时把模式迁成 LAN
+>   并盖满版本键，此后用户主动选回模拟会被保留。JVM 门 7 条（control 逐字节相同仍绿、
+>   一行 mutant 红在 3 条预期用例上）；小米手机 B 装新构建后桌面每 60 秒拉一次，
+>   46 晚睡眠 / 1195 条心率 / 1 条测量与手机快照逐项相等，14 次拉取条数不涨。
+>   翻转本身在真机上用注入夹具证的（拿该机真实 prefs 只改模式为 `mock`，冷启动后迁移日志
+>   与伴随服务都起来了，prefs 与自然迁移后的那份逐字节相同）。
+>   见 [docs/evidence/2026-11-09-xiaomi/](docs/evidence/2026-11-09-xiaomi/)。
+>   **修复要重新构建并安装 APK 才在设备上生效**；OPPO 那台还没装新构建，仍不通。
+>   手动绕过依旧有效：进「中转」页往下滚，把「模式」切到「局域网中转」。
+> - **ColorOS 后台冻结**：App 退后台约 6 秒被 `OplusHansFreezeMonitor` 冻住，同一端口前台
+>   200 / 后台超时 8012 ms，组播同时被过滤。进程还在、端口还挂在 `/proc/net/tcp6` 监听表里，
+>   所以**光看监听表会误判成服务正常**。桌面自动拉取失败走静默分支，界面上只表现为「就是不同步」。
+> - 2026-11-07 曾在小米手机 B / Android 15 上验过手环 LAN 模式的双向组播发现、
+>   `GET /info` + `GET /snapshot`、`POST /push` → `state.json` 归并落盘（一次 51861 字节：
+>   46 晚睡眠 / 1195 条心率 / 1 条测量，设备名与 MAC 一并写入，连推两次条数不变）。
+>   2026-11-09 修掉 MOCK 残留后在同一台机器上复验，拉取侧仍然是这三个数、14 次不涨；
+>   但那次与这次的结论都**不能替 OPPO 背书**——OPPO 上手环曾经验出是不通的。
+>
 > 字段名必须是 **snake_case**，且 `sleeps` / `hr_samples` / `measures` 三个数组
 > **必须始终存在**（无数据给 `[]`）—— 桌面端 `ShouhuanData` 对它们没有 `serde(default)`，
 > 缺键会让整段 Snapshot 解析失败，表现为静默丢数据。
@@ -126,7 +185,7 @@
 
 - 桌面优先绑定 `0.0.0.0:53317` 并 `join_multicast_v4` 加入组播组（接口地址通过「连 8.8.8.8 读取本机出站 IP」的技巧取得）。
 - **绑定时显式开启 `SO_REUSEADDR`**：Rust 标准库的 `UdpSocket::bind` 在 Windows 上默认不共享端口，只要本机跑着 LocalSend 就会报 `WSAEADDRINUSE (10048)`，组播接收彻底失效。用 `socket2` 开启复用后可与 LocalSend 同机共存。
-- **发送时显式设置 `IP_MULTICAST_IF`**：Windows 对组播有独立路由表，多网卡机器（尤其装了 WSL2、带 `172.25.x.x` 虚拟网卡）默认可能把宣告从虚拟网卡发出，手机所在的 WiFi 网段根本收不到。现已把出口钉到默认路由网卡（本机实测 `***REMOVED***`）。
+- **发送时显式设置 `IP_MULTICAST_IF`**：Windows 对组播有独立路由表，多网卡机器（尤其装了 WSL2、带 `172.25.x.x` 虚拟网卡）默认可能把宣告从虚拟网卡发出，手机所在的 WiFi 网段根本收不到。现已把出口钉到默认路由网卡（本机实测 `192.168.x.x`）。
 - `fingerprint` 按「主机名 + 用户名」派生并进程内缓存，跨重启稳定；否则同一台电脑会被手机反复当成新设备，桌面端也认不出自己的宣告。
 - 若组播端口仍无法绑定，会**退化为仅广播自身**（仍可宣告，但收不到手机的组播宣告）；此时只能等手机主动推送，请检查 `53317` 占用与防火墙。界面上**没有**手填 IP 的入口。
 - 发现到的设备按 `fingerprint` 去重，每 2 秒刷新一次 `last_seen`。
@@ -138,8 +197,11 @@
 不会把日志刷屏），成功经 `SnapshotReceived` 归并落盘。顶栏「自动同步：开/关」可随时关闭，
 状态持久化；「立即同步」按钮与托盘菜单则对**所有在线设备**立刻拉一次。
 
-手机端 `shouhuan` 的默认模式也已设为 `LAN`（`RelayConfig.mode` / `RelayPrefs`），开箱即会
-组播宣告并开放 `GET /snapshot`，不需要用户手动切模式或填写桌面地址。
+手机端 `shouhuan` 的默认模式是 `LAN`（`RelayConfig.mode` / `RelayPrefs`），并且带一条
+一次性 `DataMigration`：早期版本落盘过 `relay_mode="mock"` 的设备，升级后第一次读配置时
+会被迁成 LAN 并盖上 `relay_schema_version`，此后用户主动选回模拟会被保留。
+所以老设备也是开箱即会组播宣告并开放 `GET /snapshot`，不需要手动切模式或填桌面地址；
+gymbuddy 的 `lansync/` 同样默认开启。两处都要**重新构建并安装对应 APK** 才会在设备上生效。
 
 ### 端口冲突的程序内处理
 
@@ -185,8 +247,10 @@ Windows 的动态端口范围可能被改成从 `1024` 起（本机即如此）�
 > 手机端 app 是新版（默认 LAN 模式）即可自动发现并同步。首次使用只需在防火墙放行
 > `health-motion.exe` 入站（见上文「Windows 防火墙」）。
 >
-> 手机端默认模式改动在 `shouhuan` 仓库（`RelayConfig.mode = RelayMode.LAN`、
-> `RelayPrefs` 读取时默认 LAN），需要重新构建安装手机 APK 才生效。
+> 手机端「默认 LAN」改动在 `shouhuan` 仓库（`RelayConfig.mode = RelayMode.LAN`、
+> `RelayPrefs` 读取时默认 LAN）；gymbuddy 的 `lansync/` 也已默认开启，且 manifest 必须带
+> `android:usesCleartextTraffic="true"`（Android 9+ 默认禁明文，否则主动推送发不出去）。
+> 两者都要重新构建安装对应 APK 才生效。
 
 以下步骤**仅用于可选的 WiFi ADB 补充链路**（用来拉 gymbuddy 训练数据；手环数据走 LAN 已足够）：
 
@@ -289,31 +353,48 @@ cargo test
 
 | 来源 | 链路 | 说明 |
 | --- | --- | --- |
-| **桌面** | aw-qtui 内嵌 vigorhub relay 聚合本机 aw-server 后，`POST /api/health-motion/v1/push` 推送（`Snapshot.aw` 字段，`lan.rs::merge_snapshot` 全量替换合并） | 在 aw-qtui「同步 → VigorHub」标签页开启；推送是**某天全量**语义，重复推送/重试不会把时长算重 |
-| **手机 ActivityWatch** | `src/aw.rs` 对每台在线 adb 设备执行 `adb forward tcp:3560x tcp:5600`，再读同一个 REST API | 手机需安装并运行 ActivityWatch 安卓版（`net.activitywatch.android`）；USB 或无线调试均可 |
+| **桌面 · 推送** | aw-qtui 内嵌 vigorhub relay 聚合本机 aw-server 后，`POST /api/health-motion/v1/push` 推送（`Snapshot.aw` 字段，`lan.rs::merge_snapshot` 全量替换合并） | 在 aw-qtui「同步 → VigorHub」标签页开启；推送带的是**本次触达的那几天**，全量语义，重复推送/重试不会把时长算重 |
+| **桌面 · 被拉取** | aw-qtui 的 `VigorHubPeer` 以 `device_type="aw"` 往同一个组播组宣告，并暴露 `GET /api/health-motion/v1/snapshot`；桌面发现后每 60 秒自动拉一次 | 报的是**已持久化的全量累计表**（所有天），所以桌面端重启后不用等推送就能补齐。监听 `0.0.0.0` + 系统分配端口，本机回环与局域网其它 AW 主机走同一条代码 |
+| **手机 ActivityWatch** | `src/aw.rs` 对每台在线 adb 设备执行 `adb forward tcp:3560x tcp:5600`，再读同一个 REST API | 手机需安装并运行 ActivityWatch 安卓版（`dev.pt123123.awandroid`）；USB 或无线调试均可。**它的内嵌服务器只在主界面启动后才监听**（`startServerTask` 全仓只有一个调用点），没打开 App 时桌面会出一条点名序列号、让你去打开 App 的 warn 后跳过 |
 
-桌面侧由 aw-qtui 推送而不是 VigorHub 直连拉取，是为了与手环/手机链路保持同一
-「设备推送、桌面接收」模型，也让 VigorHub 不必与本机 aw-server 同机部署。
-两路数据都归一化为 `usage` 数组（`%LOCALAPPDATA%\health-motion\state.json`）。
+推送与被拉取两条路报的是同一份聚合表，不会各算一套；两者都归一化为 `usage` 数组
+（`%LOCALAPPDATA%\health-motion\state.json`），按 `(day, source, app)` 替换合并，所以互相覆盖也不会算重。
+
+`source` 默认是 `desktop`，aw-qtui 设置页里可以改（`vigorhub/sourceLabel`），留给「局域网里
+不止一台 AW 主机」的情况。**只有一台时别改**：`(day, source, app)` 是替换键，
+换标识会让同一天的数据另起一份、总量算重。
+
+数据一律经 aw-qtui 中转，VigorHub **不直连 aw-server**：这样 VigorHub 不必与 aw-server
+同机部署，也与手环/手机链路保持同一套「设备暴露快照、桌面发现并归并」的模型。
 
 聚合口径与幂等：
 
 - 只统计 `currentwindow` 桶（应用窗口），用 `afkstatus` 桶把「人离开」时段裁掉，
   剩下的是**有效使用时间**（不是开着就算）。
 - 事件按**本地日（东八区）× 来源 × 应用**累计秒数，只存聚合，不存原始事件。
-- 桌面（推送）：`model.rs::merge_usage_full` 按 (day, source, app) **替换**为推送方
+- 桌面（推送与被拉取）：`model.rs::merge_usage_full` 按 (day, source, app) **替换**为对方
   的全量累计，天然幂等——旧直连拉取残留、推送重试、推端游标重置都会被下一次
-  全量推送校准回正确值，不会重复累计。
+  全量数据校准回正确值，不会重复累计。
 - 手机（拉取）：每个桶维护事件 `id` 游标（`aw_cursors`），增量拉取、重复轮询
   **不会重复累计**；首次接入只回溯最近 30 天历史。
+  一次拉取会按闭区间 `end` **往回翻页到底**（不是只取最新一页），同毫秒并列事件按 `id`
+  去重；撞 40 页上限会出一条 warn，不会静默把中间那段跳过去。
 - 手机每 5 分钟自动轮询一次；顶栏「立即同步」也会立即触发一轮。
 - 「使用」页包含：今日使用 / 近 7 天日均 / 今日最常用应用 / 数据源数，
   近 14 天每日时长、今日与近 7 天 Top 应用、按设备（桌面 vs 手机）分布；
   概览页也加了「今日屏幕时间」卡片。
 
-手机未安装 AW 安卓版时手机一路自动跳过（只记一条 info 日志），不影响桌面数据；
-装好后无需配置，程序每轮轮询都会自动探测并接入。桌面侧需要 aw-qtui 在运行
-（其「同步 → VigorHub」标签页可看推送状态、手动立即同步）。
+手机未安装 AW 安卓版、或装了但没打开（内嵌服务器没监听）时，这一路会跳过该设备，
+但**不再静默**：日志里有一条点名 adb 序列号、说明原因并让你去打开 ActivityWatch 的 warn，
+不影响桌面数据。装好并打开后无需配置，程序每轮轮询都会自动探测并接入。桌面侧需要 aw-qtui 在运行
+（其「同步 → VigorHub」标签页可看推送状态、手动立即同步，以及被拉取半边的监听端口、
+组播组与最近一次被拉取时刻）。
+
+> **接入现状（2026-11-09）**：`VigorHubPeer` 与桌面端的 `aw` 发现逻辑都已实现并钉门
+> （本仓库 `cargo test` 84/0；aw-qtui `just peer-selftest` 48 条 PASS、control + 2 mutant
+> 三臂 `GATE_PASS`），跨进程也真的跑通过——运行中的 hub 自己发现并拉到了自测起的 AW 对端。
+> 但**两端都还没装机**，运行的仍是旧构建，所以界面上暂时还看不到「电脑使用」设备。
+> 详见 [docs/evidence/2026-11-09-aw-peer/](docs/evidence/2026-11-09-aw-peer/)。
 
 ## 系统托盘与开机自启
 
@@ -422,8 +503,14 @@ tools/
 build.rs                 # 构建期把 app.ico 与版本号写进 exe 资源
 justfile                 # 任务运行器：build/run/clean/test/icon/release/bump-version/deploy-workshop/run-workshop
 
-运行 `cargo test` 当前有 52 个单元测试，覆盖数据解析、去重合并、睡眠小时/跨天时刻格式化、
-端口顺延、自动同步限频、默认自启决策、图表组件与按自然日聚合逻辑。
+运行 `cargo test` 当前有 84 个单元测试，覆盖数据解析、去重合并、睡眠小时/跨天时刻格式化、
+端口顺延、自动同步限频、默认自启决策、推送来源归属、组播宣告筛选（`aw` / `phone` 收、
+`desktop` 与自身指纹丢）、跨仓库指纹命名空间、真 socket 拉取 AW 快照、
+AW 事件分页翻页（闭区间 `end`、同毫秒并列按 id 去重、页数上限告警不静默）、
+图表组件与按自然日聚合逻辑。
+另有 1 条 `#[ignore]` 真机门：设 `AW_PROBE_BASE=http://127.0.0.1:35600` 后
+`cargo test --offline real_device -- --ignored --nocapture`，只读不写。
+真机验证的一手数字与复现命令在 [docs/VERIFICATION.md](docs/VERIFICATION.md)。
 
 ---
 
@@ -431,6 +518,8 @@ justfile                 # 任务运行器：build/run/clean/test/icon/release/b
 
 - 所有数据**仅保存在本机** `%LOCALAPPDATA%/health-motion/state.json`，不会上传、分享或转发。
 - 代码仓库不包含任何真实健康数据（已被 `.gitignore` 排除），也不包含个人用户名 / 路径等硬编码信息（`adb.exe` 路径按当前用户环境变量推断）。
+- 真机验证的原始 dump（完整快照、`state.json`、无障碍树）放在 `docs/evidence/<日期>/raw/`，
+  该子目录被 `.gitignore` 整条排除，只留本地；入库的只有脱敏后的汇总数字与诊断输出。
 
 ---
 

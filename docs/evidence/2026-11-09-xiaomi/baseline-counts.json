@@ -1,0 +1,20 @@
+{
+  "at": "2026-11-09T05:22:39.797Z",
+  "source": "desktop state.json (flat shape)",
+  "lan_port": 18765,
+  "lan_enabled": true,
+  "auto_sync": true,
+  "device_name": "手环",
+  "device_mac": "[REDACTED-BLE-MAC]",
+  "counts": {
+    "records": 554,
+    "notes": 38,
+    "hiit": 0,
+    "stair": 4,
+    "sleeps": 46,
+    "hr": 1195,
+    "measures": 1,
+    "usage": 121,
+    "log": 61
+  }
+}

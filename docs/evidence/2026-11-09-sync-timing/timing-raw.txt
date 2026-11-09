@@ -1,0 +1,121 @@
+# 2026-11-09 18:41 同步复查原始输出（脱敏汇总，可入库）
+
+所有测量只读：不重启窗口、不点手机 UI、不写 state.json、不发 POST、不起假对端。
+
+================================================================
+[1] 组播抓包 16 秒（224.0.0.167:53317，出口 192.168.x.x）
+================================================================
+capture 16s, total datagrams: 9
+
+  ('192.168.x.x', '手环管家', 'phone', 40497): n=8
+     gaps=[2.05, 2.05, 1.95, 2.05, 1.95, 2.05, 2.05]
+  ('192.168.x.x', '健康运动', 'desktop', 18765): n=1
+
+  样本：
+  t= 1.28 from=.148 len=142 {"alias":"手环管家","device_type":"phone","port":40497,
+       "protocol":"http","fingerprint":"***REMOVED***","announce":true}
+  t= 1.78 from=.246 len=144 {"alias":"健康运动","device_type":"desktop","port":18765,
+       "protocol":"http","fingerprint":"***REMOVED***","announce":true}
+
+结论：当前只有「手环管家」一个 LAN 数据源在宣告，周期 2.0 秒且抖动 <0.1 秒。
+      gymbuddy 与两台 adb 设备均无宣告。
+
+================================================================
+[2] curl 端点计时（--noproxy '*'，3 次）
+================================================================
+GET /api/health-motion/v1/info
+  time_total=0.032683s connect=0.021707s http=200 bytes=126
+  time_total=0.171660s connect=0.164503s http=200 bytes=126
+  time_total=0.162321s connect=0.156483s http=200 bytes=126
+
+GET /api/health-motion/v1/snapshot
+  time_total=0.646868s connect=0.007297s  http=200 bytes=51877
+  time_total=0.697670s connect=0.238053s http=200 bytes=51877
+  time_total=0.586034s connect=0.056963s http=200 bytes=51877
+
+================================================================
+[3] 冷启动路径计时（bind 组播 -> 首条宣告 -> GET /snapshot，4 轮）
+================================================================
+  round1: 宣告到达 1.171s | 全量快照 1.139s | 合计 2.310s  (200, 51877 B, 手环管家:40497)
+  round2: 宣告到达 0.506s | 全量快照 1.113s | 合计 1.619s  (200, 51877 B, 手环管家:40497)
+  round3: 宣告到达 0.536s | 全量快照 0.875s | 合计 1.411s  (200, 51877 B, 手环管家:40497)
+  round4: 宣告到达 0.671s | 全量快照 1.180s | 合计 1.851s  (200, 51877 B, 手环管家:40497)
+
+  首次同步实测：1.41 ~ 2.31s，均值 1.80s
+  其中等宣告 0.51~1.17s（手机 2 秒周期），传输 0.88~1.18s
+  hub 内部 auto_sync 轮询粒度 3s -> 真实冷启动上界约 +3s
+
+脚本（Python 标准库，http.client 直连，避开系统代理）：
+----------------------------------------------------------------
+import socket,struct,time,http.client,json
+MCAST,PORT,LOCAL,PHONE='224.0.0.167',53317,'192.168.x.x','192.168.x.x'
+for i in range(4):
+    t0=time.time()
+    s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM,socket.IPPROTO_UDP)
+    s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+    s.bind(('',PORT))
+    s.setsockopt(socket.IPPROTO_IP,socket.IP_ADD_MEMBERSHIP,
+                 struct.pack('=4s4s',socket.inet_aton(MCAST),socket.inet_aton(LOCAL)))
+    s.settimeout(6)
+    ann=None
+    while True:
+        try: data,addr=s.recvfrom(65535)
+        except socket.timeout: break
+        if addr[0]==PHONE and b'announce' in data:
+            ann=json.loads(data.decode('utf-8','replace')); break
+    t_ann=time.time()-t0
+    s.close()
+    if not ann:
+        print(f'  round{i+1}: 6s 内没收到宣告'); continue
+    c=http.client.HTTPConnection(PHONE,int(ann['port']),timeout=5)
+    c.request('GET','/api/health-motion/v1/snapshot')
+    r=c.getresponse(); body=r.read(); c.close()
+    t_get=time.time()-t0-t_ann; total=time.time()-t0
+    print(f'  round{i+1}: 宣告到达 {t_ann:.3f}s | 全量快照 {t_get:.3f}s | '
+          f'合计 {total:.3f}s  ({r.status}, {len(body)} B, {ann["alias"]}:{ann["port"]})')
+    time.sleep(0.4)
+----------------------------------------------------------------
+
+================================================================
+[4] state.json 持久日志节拍（200 条环形缓冲）
+================================================================
+file mtime : 2026-11-09 18:42:15 +0800
+log        : 200 条，UTC 08:45:47 .. 10:42:55（本地 16:45 .. 18:42）
+  193 x [ok] 已合并来自 pull:192.168.x.x 的数据
+    7 x [ok] 已合并来自 push 的数据
+  warn / error : 0
+
+数据条数（与第四轮逐项相同，手机侧无新采集）：
+  records=554 notes=38 hiit_sessions=0 stair_sessions=4
+  sleeps=46 hr_samples=1195 measures=1 device_name=手环
+  usage=381  desktop=125 行/5 天/116217 秒  ***REMOVED***=256 行/23 天/200318 秒
+  aw_cursors: probe:1 / aw-watcher-window_DESKTOP-XXXX:204037 /
+              ***REMOVED***|aw-watcher-android-test:53540
+
+pull 相邻间隔分布（193 次）：
+  3s x72   57s x36   58s x41   60s x17   61s x21   4s x5
+  min=3s  max=61s
+
+按分钟聚合的转折（UTC）：
+  08:45 .. 10:02  每分钟 2 条（两台设备各一轮，成对相隔 3 秒）
+  10:03 .. 10:42  每分钟 1 条（间隔 60~61 秒）
+  -> 本地 18:03 起 gymbuddy 停止宣告，只剩手环管家
+
+================================================================
+[5] 进程 / 端口 / ADB（只读）
+================================================================
+awqtui        167608  C:\workshop\aw-qtui-0.1.43\awqtui.exe          2026/11/8 23:54:55
+health-motion 170400  C:\workshop\health-motion-0.1.4\health-motion.exe 2026/11/9 14:39:40
+localsend_app 125284  (LocalSend)                                    2026/11/7  9:36:40
+
+TCP 0.0.0.0:18765 Listen  OwningProcess 170400
+UDP 0.0.0.0:53317        OwningProcess 170400
+
+adb devices:
+  ***REMOVED***            device
+  ***REMOVED***    device
+
+state.json 状态字段：
+  connected=false  last_sync_at=None  status=未连接  phone_ip=''  adb_path=''
+  auto_sync=true   lan_enabled=true   lan_port=18765
+  -> 这些只对应 ADB 补充链路（ui/app.rs 的 sync::run 分支），与 LAN 同步无关。

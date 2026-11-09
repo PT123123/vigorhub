@@ -1,0 +1,8 @@
+# UDP 53317 组播端口共存（LocalSend 与 health-motion 同机）
+  UDP    0.0.0.0:53317          *:*                                    165344
+  UDP    0.0.0.0:53317          *:*                                    125284
+  UDP    0.0.0.0:53317          *:*                                    125284
+
+# PID 归属
+125284 = %LOCALAPPDATA%\Programs\LocalSend\localsend_app.exe
+165344 = C:\workshop\health-motion-0.1.4\health-motion.exe

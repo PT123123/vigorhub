@@ -1,0 +1,5 @@
+package:com.termux uid:10580
+package:com.mibandhub.app uid:10502
+package:org.localsend.localsend_app uid:10568
+package:com.gymbuddy uid:10470
+package:com.pt123123.gymbuddy uid:10596

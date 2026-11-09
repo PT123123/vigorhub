@@ -1,0 +1,57 @@
+# push 来源归属门：control + mutant 两臂
+日期: 2026-11-09
+副本: %TEMP%\vh-mutant（src/assets/build.rs/Cargo.toml/Cargo.lock 逐字节拷贝，diff -r 已核对相同）
+共享 CARGO_TARGET_DIR 复用已编译依赖；真源树未临时改动。
+
+## 控制臂（副本与真源逐字节相同）
+cargo test push_
+test lan::tests::push_source_labels_peer_ip ... ok
+test lan::tests::push_event_carries_peer_ip ... ok
+test lan::tests::aw_push_merge_is_idempotent_and_calibrates ... ok
+test result: ok. 3 passed; 0 failed; 64 filtered out
+
+## mutant 臂（只改 src/lan.rs:304 一处：source, -> source: "push".into(),）
+diff 真源 vs 副本：仅 304 行不同（行位 diff 核对，非全文计数）
+test lan::tests::push_source_labels_peer_ip ... ok
+test lan::tests::aw_push_merge_is_idempotent_and_calibrates ... ok
+test lan::tests::push_event_carries_peer_ip ... FAILED
+assertion left == right failed: 推送事件必须带对端 IP，否则日志里分不清手机上传与本机 relay 上传
+  left: "push"
+ right: "push:127.0.0.1"
+test result: FAILED. 2 passed; 1 failed; 64 filtered out
+
+结论：红在预期用例名上，且只红这一条；门有效。
+
+## 收尾踩到的坑：共享 target 让 mutant 产物冒充真源产物
+
+mutant 跑完后在真源树重跑 `cargo test`，期望恢复全绿，实际读到：
+
+    warning: unused variable: `source`  --> src\lan.rs:297:17
+    test lan::tests::push_event_carries_peer_ip ... FAILED
+      left: "push"   right: "push:127.0.0.1"
+    test result: FAILED. 66 passed; 1 failed
+
+真源 src/lan.rs:304 明明是 `source,`（grep 与 Read 都核过），却报「source 未使用」——
+这正是 mutant 那一行的签名：改成 `source: "push".into()` 之后，297 行的 let 绑定就没人读了。
+回读 %TEMP%\vh-mutant\src\lan.rs:296-306 确认副本里就是这一行。
+
+原因：副本没有自己的 target，走的是共享 CARGO_TARGET_DIR，两棵树算出**同一个**
+extra-filename（health_motion-c4f4b41b976a3603.exe）。副本是 12:38 拷的，mtime 比真源的
+12:28:52 新，cargo 的本地指纹按相对路径 + mtime 判新鲜度，于是真源反而被判「比产物旧」= fresh，
+直接复用了 mutant 二进制，连诊断都是缓存回放。产物 mtime 停在 12:39:17 没动，
+而每次 `cargo test` 仍花 30~45 秒（build.rs 的 rc.exe + 链接），看着像重编了，其实没有。
+
+修法与回读（三条腿）：
+
+    cargo clean -p health-motion      → Removed 5836 files, 4.7GiB total
+    cargo test --bin health-motion    → test result: ok. 67 passed; 0 failed
+    产物 target/debug/deps/health_motion-c4f4b41b976a3603.exe
+      mtime = 2026-11-09 12:59:27 +0800（本轮，不再是 12:39:17）
+      size  = 3984384
+      sha256 = aec8c7b9e1797957b0abb613b1c228d59119770a013509ce9175ad29f4e168c6
+    编译诊断里 `unused variable: source` 消失
+    副本 vs 真源 `diff`：只有 304c304 一处（行位核对，非全文计数）
+
+教训：源码副本 mutant 一律给副本**自己的** --target-dir；若为省编译时间共享了 target，
+收尾必须 `cargo clean -p <pkg>` 再全量重跑，并把「产物 mtime 是本轮 + 那条 mutant 签名诊断消失」
+当成恢复完成的判据，不能只看 cargo 说了句 Finished。

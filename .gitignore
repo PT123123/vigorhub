@@ -17,3 +17,7 @@ __pycache__/
 .vscode/
 .DS_Store
 *.rs.bk
+
+# 真机验证的原始 dump：含完整健康数据/设备标识，只留本地，绝不入库
+# （汇总数字与诊断输出在 docs/evidence/<日期>/ 根下，可以提交）
+docs/evidence/**/raw/

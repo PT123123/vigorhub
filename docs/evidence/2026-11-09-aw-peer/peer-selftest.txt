@@ -1,0 +1,78 @@
+[vc-env] VS=C:\Program Files\Microsoft Visual Studio\2022\Community  VCVER=14.44.35207  SDK=10.0.26100.0
+Microsoft (R) C/C++ Optimizing Compiler Version 19.44.35228 for x64
+Copyright (C) Microsoft Corporation.  All rights reserved.
+
+vigorhubpeer_selftest.cpp
+moc_vigorhubpeer.cpp
+vigorhubpeer.cpp
+Generating Code...
+Microsoft (R) Incremental Linker Version 14.44.35228.0
+Copyright (C) Microsoft Corporation.  All rights reserved.
+
+/out:tools/vigorhubpeer_selftest.exe 
+C:/Qt/6.8.3/msvc2022_64/lib/Qt6Core.lib 
+C:/Qt/6.8.3/msvc2022_64/lib/Qt6Network.lib 
+vigorhubpeer_selftest.obj 
+moc_vigorhubpeer.obj 
+vigorhubpeer.obj 
+== 身份 ==
+  [PASS] fingerprint is 32 lowercase hex chars
+  [PASS] fingerprint is stable across calls
+  [PASS] fingerprint differs from hub namespace (same host+user must not collide)
+  [PASS] device_type is aw, not desktop (hub drops desktop announces)
+== 报文形状 ==
+  [PASS] info carries alias
+  [PASS] info device_type
+  [PASS] info carries the given port
+  [PASS] info protocol
+  [PASS] info fingerprint matches
+  [PASS] announce is a JSON object
+  [PASS] announce is FLAT, not nested under info
+  [PASS] announce flag is true
+  [PASS] announce carries port
+  [PASS] announce device_type
+== 路由（纯函数）==
+  [PASS] GET /info -> 200
+  [PASS] GET /info body reports the listening port
+  [PASS] GET /snapshot -> 200
+  [PASS] GET /snapshot returns exactly what the provider gave
+  [PASS] GET /snapshot without provider still returns valid JSON
+  [PASS] query string does not break path matching
+  [PASS] unknown path -> app marker
+  [PASS] POST -> 405 (peer only serves GET; push goes the other way)
+== 真网络：TCP ==
+  [PASS] peer starts stopped
+  [PASS] start() succeeds
+  [PASS] listening port is assigned by the OS, not hardcoded
+  [PASS] isRunning after start
+  [PASS] start() is idempotent
+  [PASS] listener is bound to Any (wildcard), not LocalHost-only
+  [PASS] real TCP GET /snapshot -> 200
+  [PASS] real TCP /snapshot body matches provider
+  [PASS] real TCP GET /info -> 200
+  [PASS] real /info reports the actual listening port (hub pulls this value)
+  [PASS] real /info device_type
+  [PASS] real /info alias
+  [PASS] control: a LocalHost-only server can be created
+  [PASS] control: the probe harness itself works over loopback (200 from LocalHost-only server)
+  [PASS] control: that server really is LocalHost-only, so it differs from the peer under test
+  [INFO] in-process probe to non-loopback .246 -> unreachable (timeout after 5s (state=0))
+  [INFO] in-process probe to non-loopback .1 -> unreachable (timeout after 5s (state=0))
+  [INFO] 上面这条超时不代表缺陷：跨进程的真实 hub 能拉到本机（见 docs 证据）
+== 真网络：组播宣告 ==
+    multicast: own=1 foreign=2 (shared group with hub / LocalSend)
+  [PASS] our own multicast announce arrived on 224.0.0.167:53317
+  [PASS] received announce has device_type aw
+  [PASS] received announce reports the live listening port
+  [PASS] received announce is FLAT on the wire (hub's serde flatten needs this)
+  [PASS] received announce flag is true
+== 起停 ==
+  [PASS] stop() releases the port
+  [PASS] stop() is idempotent
+  [PASS] start() works again after stop
+  [PASS] a new port is assigned after restart
+  [PASS] restart still binds Any (not LocalHost-only)
+  [PASS] restarted peer still serves /info
+
+peer-selftest: fail=0 skip=0
+peer-selftest exit=0
