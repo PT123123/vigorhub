@@ -45,7 +45,7 @@ src/autostart.rs 的 refresh_if_stale 与 src/lan.rs 的 bind_http_server）。
     %LOCALAPPDATA%\\vigorhub\\state.json（见 src/store.rs）。
     两者互不影响，替换构建不会动到数据。
 
-用法（由 justfile 的 deploy-workshop 按此顺序调用）：
+用法（由 justfile 的 deploy 按此顺序调用）：
 
     python tools/deploy_workshop.py --bump-only   # 1) 先推进版本号并写回 Cargo.toml
     cargo build --release                         # 2) 用新版本号构建
@@ -226,7 +226,7 @@ def run_latest():
     请求它走正常退出链路并等待完成。
     """
     if not os.path.isdir(WORKSHOP):
-        raise SystemExit(f"{WORKSHOP} 不存在 —— 请先执行 just deploy-workshop")
+        raise SystemExit(f"{WORKSHOP} 不存在 —— 请先执行 just deploy")
 
     candidates = []
     for name in os.listdir(WORKSHOP):
@@ -299,13 +299,13 @@ def main() -> None:
     # 不做 rmtree：版本化目录里可能还放着用户的东西，只覆盖 exe 本身。
     shutil.copy2(BINARY, dest_exe)
 
-    print("[done] deploy-workshop 完成:")
+    print("[done] deploy 完成:")
     print(f"  {dest_exe}")
 
     # 自检 1：构建产物必须比 Cargo.toml 新（防止「根本没重新构建」就照旧拷贝）
     if os.path.getmtime(BINARY) < os.path.getmtime(CARGO_TOML):
         print(f"[warn] target\\release\\{EXE_NAME} 比 Cargo.toml 还旧 —— 这次很可能没有真正重建。")
-        print("       先跑 cargo build --release，再执行 deploy-workshop。")
+        print("       先跑 cargo build --release，再执行 deploy。")
         sys.exit(1)
 
     # 自检 2：目录名必须等于 exe 内嵌的 FileVersion

@@ -1,5 +1,11 @@
 # VigorHub - 任务运行器（just）
 # 默认 shell 用 sh（Git Bash）；Windows 上若没有 sh，可改为 set shell := ["powershell.exe", "-NoProfile", "-Command"]
+#
+#   just deploy        # PATCH +1 → release 构建 → 拷到 C:\workshop\vigorhub-<版本>\vigorhub.exe
+#   just run-workshop  # 启动版本化目录里版本号最新的那份（不重新构建）
+#
+# deploy 与本机其他 Windows 应用（slidetrace / aura / flowtary / taskinformer）同一套约定：
+# 版本化目录、bump 必须在构建之前、目录名版本 == exe 内嵌 FileVersion。
 
 set shell := ["sh", "-c"]
 
@@ -33,18 +39,21 @@ test:
 release: icon
     cargo build --release
 
-# 推进 Cargo.toml 的 patch 版本号（deploy-workshop 会在构建前调用）。
+# 推进 Cargo.toml 的 patch 版本号（deploy 会在构建前调用）。
 bump-version:
     python tools/deploy_workshop.py --bump-only
 
-# 与其他 Windows 应用（slidetrace / aura / flowtary / taskinformer）同一套约定：
 # bump 必须在 cargo build 之前 —— 否则目录名是 0.1.1、里面的 exe 还带着 0.1.0 的号
 # （版本号是编译期常量，winresource 会写进 PE 版本资源）。
 # --no-bump 阶段会核对 exe 内嵌 FileVersion 与目录名是否一致，不一致就报错。
-# 发布构建并部署到 C:\workshop\vigorhub-<版本>（每次 PATCH +1）。
-deploy-workshop: icon bump-version
+# 发布构建并部署到 C:\workshop\vigorhub-<版本>\vigorhub.exe（每次 PATCH +1）。
+deploy: icon bump-version
     cargo build --release
     python tools/deploy_workshop.py --no-bump
+
+# 兼容旧命令名：老习惯 / 旧文档里写的是 deploy-workshop，等价于 just deploy。
+deploy-workshop: deploy
+    @echo "[just] deploy-workshop 是旧名，等价于 just deploy"
 
 # 启动最近一次部署到 workshop 的构建（不重新构建）。
 # 直接从版本化目录启动，避免误跑 target/release 里的开发产物。
