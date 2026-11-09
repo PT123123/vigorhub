@@ -22,7 +22,10 @@
 
 下面「环境 / 验证矩阵 / 各链路小节」讲的是第 1 轮 OPPO；第 2–5 轮各自有独立小节。
 
-## 环境
+## 环境（第一轮记录）
+
+下面的版本号是 2026-11-09 第一轮时的现场；当前装机状态（hub 0.1.5、aw-qtui 0.1.44、
+手环 2.1.1 / vc20）见[第六轮](#第六轮三端装机与-lanpub19241936)。
 
 | 项 | 值 |
 | --- | --- |
@@ -462,14 +465,43 @@ SecurityException: Permission Denial: starting Intent { ... } from null (pid=297
 - 手机 AW 的 185 行 / 5 天 / 16.2 小时历史缺口照旧（256 行 / 23 天 / 55.6h，
   游标 `last_id=53540` 未动），与同步节拍无关，仍要装机 + 清游标重拉。
 
+## 第六轮：三端装机与 lanpub（19:24–19:36）
+
+把前五轮验证过的改动装到机器上，并把新 APK 发布到局域网仓库。证据目录
+[evidence/2026-11-09-deploy/](evidence/2026-11-09-deploy/)。
+
+| 端 | 版本 | 装机位置 | PID / 启动 | 识别依据 |
+| --- | --- | --- | --- | --- |
+| health-motion | 0.1.5 | `C:\workshop\health-motion-0.1.5\` | 176144 / 18:53:25 | exe FileVersion=0.1.5 |
+| aw-qtui | 0.1.44 | `c:\workshop\aw-qtui-0.1.44\` | 31716 / 19:02:18 | 目录 + CMake 版本 + exe mtime 18:59:27（VERSIONINFO 是 0.0.0，不可用作判据） |
+| 手环管家 | 2.1.1 / vc20 | OPPO `com.mibandhub.app`（uid 10502） | 19:24:23 覆盖安装 | `dumpsys package` + APK sha256 `703ac7b8…419eeb` |
+
+装机后 14 秒组播抓包（19:35 那次）同时看到四条宣告：hub `desktop:18765`、
+aw-qtui `aw:37644`、OPPO 手环管家 `phone:34437`、小米旧版手环管家 `phone:40497`。
+OPPO 重启后端口从 37269 变 34437，宣告随实际端口走；hub 持久日志里
+`pull:192.168.x.x`（OPPO 用 `.158`）在 11:35:10 / 11:36:11 连续两次 ok，
+升级加重启没让发现链路掉线。
+
+手环 2.1.1 的 LAN 态由四条外部行为确认：`0.0.0.0:34437` 对 uid 10502 监听、
+`relay-discovery` 组播锁、每 2 秒一条 `phone` 宣告、hub 每 61 秒拉一次。
+升级后第一次启动的 logcat 里**没有**看到 `RelayPrefs: 历史遗留的模拟中转已迁移…`
+那一行——装包触发的自动拉起可能已经把迁移跑掉，而 `logcat -c` 在 5 分钟之后，
+证据落在被清掉的窗口里；release 读不到 `relay.preferences_pb`，没法事后确认。
+所以本轮只声明「升级后处于 LAN 态」，迁移分支本身由 7 个 JVM 测试覆盖。
+
+lanpub：`lanrepo/repo/com.mibandhub.app_20.apk`，15540861 字节，sha256 与
+`dist/shouhuan.apk` 逐位相同；索引里 `com.mibandhub.app` 有 vc17/18/19/20
+四个构建，全仓库 22 个包 / 101 个构建，自检「索引点名的文件全在仓库里」。
+
 ## 证据文件
 
 下表列的是第一轮 OPPO 的文件。第二轮小米、第三轮 AW 对等、第四轮全 app 复测、
-第五轮同步节拍复查各有自己的目录与 README：
+第五轮同步节拍复查、第六轮三端装机各有自己的目录与 README：
 [evidence/2026-11-09-xiaomi/](evidence/2026-11-09-xiaomi/)、
 [evidence/2026-11-09-aw-peer/](evidence/2026-11-09-aw-peer/)、
 [evidence/2026-11-09-all-apps/](evidence/2026-11-09-all-apps/)、
-[evidence/2026-11-09-sync-timing/](evidence/2026-11-09-sync-timing/)。
+[evidence/2026-11-09-sync-timing/](evidence/2026-11-09-sync-timing/)、
+[evidence/2026-11-09-deploy/](evidence/2026-11-09-deploy/)。
 
 根目录下的都是脱敏后的汇总数字与诊断输出，可以入库。
 **`raw/` 整个子目录被 `.gitignore` 排除**（规则 `docs/evidence/**/raw/`），
@@ -512,7 +544,7 @@ SecurityException: Permission Denial: starting Intent { ... } from null (pid=297
 
 其余实测发现的问题（自动拉取静默失败、日志 UTC 时间戳、ColorOS 冻结）
 按「谁能修」分组记在 [KNOWN-ISSUES.md](KNOWN-ISSUES.md)。手环 MOCK 残留已在第二轮修掉并装机复验，
-AW 分页截断在第四轮修掉（未装机）。
+AW 分页截断在第四轮修掉、第六轮随 0.1.5 装机。
 
 ## 没覆盖到的
 
@@ -523,8 +555,10 @@ AW 分页截断在第四轮修掉（未装机）。
   修复后的翻转证据来自小米上注入的夹具 + JVM mutant 门，不是天然长出来的遗留状态。
 - **ADB 私有数据链路**：OPPO 上两个 App 都是 release，`run-as` 被拒；小米这轮装了同号 debug
   构建才走通，OPPO 上这条限制依旧成立。
-- **AW 对等链路的装机态**：代码与门都完成，但两端运行的都还是旧构建，界面上还看不到
-  「电脑使用」设备。多主机来源标识（`vigorhub/sourceLabel`）留了口子，没在真·第二台 AW 主机上验过。
-- **AW 分页修复的装机态**：修好的 `src/aw.rs` 没装机，已丢的 185 行还在丢着。装机后要一起清
-  该桶游标与该来源的 usage 行再重拉，只清游标会双计（`merge_usage` 是累加）。
+- **AW 对等链路的第二台主机**：0.1.44 已装机并在组播里以 `aw` 类型宣告 `:37644`，
+  hub 也在拉本机的 aw 对端；但「另一台电脑的 AW」仍未验。多主机来源标识
+  （`vigorhub/sourceLabel`）留了口子，没在真·第二台 AW 主机上验过。
+- **AW 分页修复的历史欠账**：0.1.5 已装机跑着修好的 `src/aw.rs`，但已丢的 185 行
+  （5 天 / 16.2 小时）要清 `aw_cursors` 里小米那条游标、同时删该来源的 usage 行再重拉
+  （只清游标会双计，`merge_usage` 是累加）。小米这次 ADB 没连上，留到下次。
 - **MIUI 后台冻结**：小米这轮没测，不能假设 ColorOS 的冻结问题在这台机器上不存在。

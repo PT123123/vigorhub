@@ -166,7 +166,11 @@ aw-qtui 自测里独立重算 hub 那一套再断言不相等），改一边必�
 >   翻转本身在真机上用注入夹具证的（拿该机真实 prefs 只改模式为 `mock`，冷启动后迁移日志
 >   与伴随服务都起来了，prefs 与自然迁移后的那份逐字节相同）。
 >   见 [docs/evidence/2026-11-09-xiaomi/](docs/evidence/2026-11-09-xiaomi/)。
->   **修复要重新构建并安装 APK 才在设备上生效**；OPPO 那台还没装新构建，仍不通。
+>   **修复要重新构建并安装 APK 才在设备上生效**；2026-11-09 晚已把 2.1.1 / vc20 release
+>   装到 OPPO，升级后监听 `0.0.0.0:34437`、持 `relay-discovery` 组播锁、每 2 秒宣告、
+>   hub 每 61 秒拉取成功。升级后首次启动的 logcat 没留下迁移那一行（装包触发的自动拉起
+>   可能已跑过迁移，取证用的 `logcat -c` 晚于它），所以只按四条外部行为声明 LAN 态，
+>   见 [docs/evidence/2026-11-09-deploy/](docs/evidence/2026-11-09-deploy/)。
 >   手动绕过依旧有效：进「中转」页往下滚，把「模式」切到「局域网中转」。
 > - **ColorOS 后台冻结**：App 退后台约 6 秒被 `OplusHansFreezeMonitor` 冻住，同一端口前台
 >   200 / 后台超时 8012 ms，组播同时被过滤。进程还在、端口还挂在 `/proc/net/tcp6` 监听表里，
@@ -393,8 +397,12 @@ cargo test
 > **接入现状（2026-11-09）**：`VigorHubPeer` 与桌面端的 `aw` 发现逻辑都已实现并钉门
 > （本仓库 `cargo test` 84/0；aw-qtui `just peer-selftest` 48 条 PASS、control + 2 mutant
 > 三臂 `GATE_PASS`），跨进程也真的跑通过——运行中的 hub 自己发现并拉到了自测起的 AW 对端。
-> 但**两端都还没装机**，运行的仍是旧构建，所以界面上暂时还看不到「电脑使用」设备。
-> 详见 [docs/evidence/2026-11-09-aw-peer/](docs/evidence/2026-11-09-aw-peer/)。
+> 两端已装机（aw-qtui 0.1.44 / hub 0.1.5），组播里能同时看到本机的 `desktop:18765` 与
+> `aw:37644` 两条宣告，hub 每 60 秒拉一次 aw 对端，用量已按 `desktop` 来源归并进
+> `state.json`（126 行）；界面上的设备卡片没有截图复核。
+> 另一台电脑的 AW 主机仍未验。详见
+> [docs/evidence/2026-11-09-aw-peer/](docs/evidence/2026-11-09-aw-peer/) 与
+> [docs/evidence/2026-11-09-deploy/](docs/evidence/2026-11-09-deploy/)。
 
 ## 系统托盘与开机自启
 

@@ -5,6 +5,21 @@
 
 ## 2026-11-09
 
+### 装机：hub 0.1.5、aw-qtui 0.1.44、手环管家 2.1.1（vc20），lanpub 发布（19:24–19:36）
+
+- `health-motion` 0.1.5 装到 `C:\workshop\health-motion-0.1.5\`，PID 176144，`:18765`，
+  84 测试全过（1 ignored）。
+- `aw-qtui` 0.1.44 装到 `c:\workshop\aw-qtui-0.1.44\`，PID 31716，对等端口 `:37644`，
+  48 项 peer-selftest 全过；单实例交接成功。exe 的 VERSIONINFO 仍是 0.0.0，
+  版本只认目录 + CMake + 产物时间。
+- 手环管家 2.1.1 / vc20 覆盖安装到 OPPO：`0.0.0.0:34437` 监听、`relay-discovery`
+  组播锁、每 2 秒 `phone` 宣告、hub 每 61 秒拉取，四条外部行为都是 LAN 态。
+  升级后没在 logcat 里留下 mock→lan 迁移那一行（装包触发的自动拉起可能已跑过迁移，
+  `logcat -c` 晚于它），所以只声明「升级后处于 LAN 态」，迁移分支仍由 7 个 JVM 测试覆盖。
+- lanpub：`repo/com.mibandhub.app_20.apk`（15540861 字节，sha256 `703ac7b8…419eeb`，
+  与 `dist/shouhuan.apk` 相同）；全仓库 22 个包 / 101 个构建，索引自检通过。
+- 仍未做：清小米那条 `aw_cursors` 并删对应 usage 行后重拉已丢的 185 行（小米 ADB 没连上）。
+
 ### 验证：同步稳态复查与冷启动速度基准（18:41）
 
 只读复查，不改代码、不重启窗口、不点手机 UI、不写 `state.json`。
