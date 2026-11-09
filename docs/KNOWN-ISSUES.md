@@ -49,6 +49,12 @@ logcat 无 `LanRelayServer` 输出；无障碍读屏确认界面停在「当前�
 
 **仍要注意**：修复要重新构建并安装 APK 才在设备上生效。天然遗留设备上的翻转只有
 OPPO 那一例（当时是发现问题，不是验证修复）；修复后的翻转证据来自注入夹具 + JVM mutant 门。
+2026-11-09 19:24 已把 2.1.1 / vc20 release 覆盖装到这台 OPPO：升级后
+`0.0.0.0:34437` 监听、`relay-discovery` 组播锁、每 2 秒 `phone` 宣告、hub 每 61 秒拉取，
+四条外部行为都是 LAN 态。但升级后首次启动的 logcat 里没有迁移那一行——
+装包触发的自动拉起可能已先把迁移跑掉，而取证用的 `logcat -c` 在 5 分钟后；
+release 读不到 `relay.preferences_pb`，这一点无法事后确认。见
+[evidence/2026-11-09-deploy/](evidence/2026-11-09-deploy/)。
 用户手动绕过仍然有效：进「中转」页往下滚，把「模式」切到「局域网中转」
 （选择器在 `RelayScreen.kt:267`，在折叠区下方）。
 
@@ -195,18 +201,19 @@ README 写「两端都已按本契约接入」「开箱即会组播宣告」。�
 
 ## ActivityWatch 对等链路（2026-11-09 新增）
 
-### 10. AW 对等能力已实现并钉门，但两端都还没装机
+### 10. AW 对等能力已实现并钉门，0.1.44 / 0.1.5 已装机
 
-**状态：代码 + 门完成，部署待点头。**
+**状态：两端已装机，正在组播里互通；第二台 AW 主机仍没验。**
 
 aw-qtui 新增 `VigorHubPeer`（`device_type="aw"` 的组播宣告 + `/info` + `/snapshot`），
 本仓库把发现过滤抽成 `peer_from_announce` 并加了 8 条门（`cargo test` 75/0）。
 aw-qtui 侧 `just peer-selftest` 48 条 PASS / fail=0 / skip=0，control + 两个 mutant 三臂
 `GATE_PASS`。全过程与一手数字见 [evidence/2026-11-09-aw-peer/](evidence/2026-11-09-aw-peer/)。
 
-但**运行中的两个程序都还是旧构建**：`C:\workshop\aw-qtui-0.1.43\awqtui.exe` 不含
-`VigorHubPeer`，`C:\workshop\health-motion-0.1.4\health-motion.exe` 不含本轮重构。
-所以现在界面上还看不到「电脑使用」这类设备，屏幕使用数据仍只走原有的推送链路。
+2026-11-09 已装机：`aw-qtui` 0.1.44（PID 31716，对等端口 `:37644`）与
+`health-motion` 0.1.5（PID 176144，`:18765`）。组播里能同时看到本机的
+`desktop` 与 `aw` 两条宣告，hub 每 60 秒拉 aw 对端；本机这条路径已通。
+仍未验的是**另一台电脑的 AW**（多主机来源标识 `vigorhub/sourceLabel` 没在第二台主机上跑过）。
 
 装机要注意：aw-qtui 的版本号必须跟着 bump。新旧内部版本相同时单实例仲裁走同版本分支，
 交接会无声失败（justfile `bump-version` 的注释写了原因）。
@@ -239,9 +246,9 @@ aw-qtui 自测里 `hubStyleFingerprint()` 独立重算 hub 那一套再断言不
 进程内探测只打印 `[INFO]`，并另配一个只绑 `LocalHost` 的 `QTcpServer` 当 control
 证明探测夹具本身是好的。mutant 臂把 `Any` 改成 `LocalHost` 之后硬门确实红。
 
-### 13. 手机 AW 首轮只读最新 5000 条事件，游标却推到 max id —— 已修，未装机
+### 13. 手机 AW 首轮只读最新 5000 条事件，游标却推到 max id —— 已修并装机，历史欠账未补
 
-**状态：`src/aw.rs` 已修并钉门；运行中的程序仍是旧构建。**
+**状态：`src/aw.rs` 的修复随 hub 0.1.5 装机运行；已丢的 185 行还没重拉。**
 
 原代码 `const EVENTS_LIMIT: usize = 5000` 把「一页」当成「一整个窗口」：
 aw-server 的 `limit` 只截**最新的一页**，而代码随后把游标推到
@@ -256,7 +263,7 @@ aw-server 的 `limit` 只截**最新的一页**，而代码随后把游标推到
 真机 + 单页 mutant 5000 且 RED。见
 [evidence/2026-11-09-all-apps/paging-gate.txt](evidence/2026-11-09-all-apps/paging-gate.txt)。
 
-**已丢的 185 行不会自动回来。** 装机后要恢复这部分历史，必须同时做两件事：
+**已丢的 185 行不会自动回来。** 0.1.5 已装机，但要补这段历史必须同时做两件事：
 
 1. 删掉 `aw_cursors` 里 `***REMOVED***|aw-watcher-android-test` 那一条；
 2. 删掉 `usage` 里该来源（`source` 不是 `desktop`）的全部行。
