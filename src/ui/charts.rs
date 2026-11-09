@@ -1,15 +1,19 @@
-//! 通用图表与卡片组件。
+//! 通用图表与卡片组件（「深空玻璃」版）。
 //!
 //! 全部用 GPUI 原生元素实现，不引第三方绘图库：
 //! - 折线 / 面积图用 `canvas` + `PathBuilder` 画路径；
-//! - 柱状、堆叠占比、日历热力图用普通 `div` 拼；
-//! - 颜色统一取自 [`crate::ui::theme`]，深色主题下不出现刺眼的浅底。
+//! - 柱状 / 堆叠占比 / 日历热力图用普通 `div` 拼；
+//! - 视觉统一走 [`crate::ui::components`]，颜色走 [`crate::ui::theme`]。
+//!
+//! 公开 API 与旧版完全一致，`app.rs` / `dashboard.rs` 只需换皮不用改调用。
 
 use gpui::{
-    canvas, div, px, rgb, Div, FontWeight, IntoElement, PathBuilder, Rgba, SharedString,
+    canvas, div, px, relative, rgb, Div, FontWeight, IntoElement, PathBuilder, Rgba,
+    SharedString,
 };
 use gpui::prelude::*;
 
+use crate::ui::components as c;
 use crate::ui::theme;
 
 /// 折线图的一个数据系列。单位写进 `unit`，图例会显示峰值与单位。
@@ -44,59 +48,17 @@ pub fn stat_card(label: &str, value: f32, color: Rgba) -> Div {
 
 /// 统计卡片（文本版），用于「7.8 小时」「23:10 → 07:00」这类非纯数字指标。
 pub fn stat_card_text(label: &str, value: impl Into<SharedString>, color: Rgba) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(2.))
-        .p(px(14.))
-        .w(px(150.))
-        .min_w(px(150.))
-        .bg(rgb(theme::CARD))
-        .rounded(px(8.))
-        .border_1()
-        .border_color(rgb(theme::BORDER))
-        .child(
-            div()
-                .text_size(px(22.))
-                .font_weight(FontWeight::BOLD)
-                .text_color(color)
-                .child(value.into()),
-        )
-        .child(
-            div()
-                .text_size(px(12.))
-                .text_color(rgb(theme::TEXT_MUTED))
-                .child(label.to_string()),
-        )
+    c::kpi(label, value, color)
 }
 
 /// 带标题的图表面板。
 pub fn section(title: &str, chart: impl IntoElement) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(10.))
-        .p(px(14.))
-        .bg(rgb(theme::CARD))
-        .rounded(px(8.))
-        .border_1()
-        .border_color(rgb(theme::BORDER))
-        .child(
-            div()
-                .text_size(px(15.))
-                .font_weight(FontWeight::BOLD)
-                .child(title.to_string()),
-        )
-        .child(chart)
+    c::panel(title, "", chart)
 }
 
-/// 空数据提示，避免图表区域一片空白让人以为坏了。
+/// 空数据提示：居中卡片，避免图表区域一片空白让人以为坏了。
 pub fn empty_hint(text: &str) -> Div {
-    div()
-        .p(px(12.))
-        .text_size(px(13.))
-        .text_color(rgb(theme::TEXT_MUTED))
-        .child(text.to_string())
+    c::empty_state(text, "同步设备数据后这里会自动填充")
 }
 
 /// 横向条形图（整数值）。
@@ -104,7 +66,7 @@ pub fn bars(items: &[(String, f32)], color: u32) -> Div {
     bars_fmt(items, color, 0, "")
 }
 
-/// 横向条形图（可指定小数位与单位，例如 `1` + `"h"` 显示 `7.8h`）。
+/// 横向条形图：淡色轨道 + 亮色填充 + 右侧数值，铺满面板宽度。
 pub fn bars_fmt(items: &[(String, f32)], color: u32, decimals: usize, suffix: &str) -> Div {
     if items.is_empty() {
         return empty_hint("这个时间范围内还没有数据");
@@ -118,36 +80,64 @@ pub fn bars_fmt(items: &[(String, f32)], color: u32, decimals: usize, suffix: &s
     div()
         .flex()
         .flex_col()
-        .gap(px(5.))
+        .gap(px(3.))
         .children(items.iter().map(move |(label, v)| {
-            let w = (v / max * 260.0).clamp(0.0, 260.0);
+            let ratio = (v / max).clamp(0.0, 1.0);
+            let value = format!("{:.*}{}", decimals, v, suffix);
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(8.))
+                .gap(px(12.))
+                .py(px(5.))
+                .px(px(6.))
+                .rounded(px(8.))
+                .hover(|s| s.bg(c::tint(theme::CARD_HOVER, 0.45)))
                 .child(
                     div()
-                        .w(px(96.))
-                        .min_w(px(96.))
+                        .w(px(110.))
+                        .min_w(px(110.))
                         .text_size(px(11.))
                         .text_color(rgb(theme::TEXT_MUTED))
                         .child(label.clone()),
                 )
                 .child(
                     div()
-                        .h(px(14.))
-                        .w(px(w.max(2.0)))
-                        .bg(rgb(color))
-                        .rounded(px(3.)),
+                        .flex_1()
+                        .h(px(8.))
+                        .rounded(px(4.))
+                        .bg(rgb(theme::TRACK))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(ratio))
+                                .rounded(px(4.))
+                                .bg(c::gradient(
+                                    mix(theme::TRACK, color, 0.55),
+                                    color,
+                                )),
+                        ),
                 )
                 .child(
                     div()
+                        .w(px(58.))
+                        .min_w(px(58.))
                         .text_size(px(11.))
-                        .text_color(rgb(theme::TEXT_MUTED))
-                        .child(format!("{:.*}{}", decimals, v, suffix)),
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(theme::TEXT))
+                        .child(value),
                 )
         }))
+}
+
+/// 把两个颜色按 t 混合，用于条形渐变起点（起点比主色暗一档，避免刺眼）。
+fn mix(a: u32, b: u32, t: f32) -> u32 {
+    let chan = |shift: u32| -> u32 {
+        let av = ((a >> shift) & 0xff) as f32;
+        let bv = ((b >> shift) & 0xff) as f32;
+        ((av + (bv - av) * t) as u32) << shift
+    };
+    chan(16) | chan(8) | chan(0)
 }
 
 /// 图例：一串「色块 + 文字」。
@@ -156,23 +146,21 @@ pub fn legend(items: &[(String, u32)]) -> Div {
         .flex()
         .flex_row()
         .flex_wrap()
-        .gap(px(14.))
+        .gap(px(8.))
         .children(items.iter().map(|(label, color)| {
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(6.))
+                .gap(px(7.))
+                .px(px(9.))
+                .py(px(5.))
+                .rounded(px(8.))
+                .bg(c::tint(*color, 0.09))
+                .child(c::dot(*color, 7.))
                 .child(
                     div()
-                        .w(px(10.))
-                        .h(px(10.))
-                        .rounded(px(2.))
-                        .bg(rgb(*color)),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
+                        .text_size(px(11.))
                         .text_color(rgb(theme::TEXT_MUTED))
                         .child(label.clone()),
                 )
@@ -182,11 +170,11 @@ pub fn legend(items: &[(String, u32)]) -> Div {
 /// 折线 / 面积图。`labels` 是日期轴，`series` 每条线按自己的峰值归一化
 /// （不同单位不共享刻度，避免「心率 70」把「训练 3 次」压成一条平线）。
 pub fn line_chart(labels: &[String], series: &[LineSeries], height: f32) -> Div {
-    const W: f32 = 720.0;
-    const PAD_L: f32 = 8.0;
-    const PAD_R: f32 = 8.0;
-    const PAD_T: f32 = 10.0;
-    const PAD_B: f32 = 8.0;
+    const W: f32 = 760.0;
+    const PAD_L: f32 = 10.0;
+    const PAD_R: f32 = 10.0;
+    const PAD_T: f32 = 14.0;
+    const PAD_B: f32 = 10.0;
     let plot_w = W - PAD_L - PAD_R;
     let plot_h = (height - PAD_T - PAD_B).max(20.0);
     let n_points = labels.len().max(1);
@@ -203,14 +191,14 @@ pub fn line_chart(labels: &[String], series: &[LineSeries], height: f32) -> Div 
             // Pixels 的内部字段是 crate-private，用公开的 From<Pixels> for f32。
             let ox = f32::from(bounds.origin.x);
             let oy = f32::from(bounds.origin.y);
-            // 5 条横向网格线
+            // 5 条横向网格线：极淡，只做读数参照。
             for i in 0..=4 {
                 let y = oy + PAD_T + plot_h * (i as f32 / 4.0);
                 let mut grid = PathBuilder::stroke(px(1.0));
                 grid.move_to(gpui::point(px(ox + PAD_L), px(y)));
                 grid.line_to(gpui::point(px(ox + PAD_L + plot_w), px(y)));
                 if let Ok(path) = grid.build() {
-                    window.paint_path(path, rgb(theme::BORDER));
+                    window.paint_path(path, c::tint(theme::STROKE, 0.9));
                 }
             }
             for (color, values) in &paint_series {
@@ -223,7 +211,7 @@ pub fn line_chart(labels: &[String], series: &[LineSeries], height: f32) -> Div 
                 let y_at = |v: f32| oy + PAD_T + plot_h * (1.0 - (v / max).clamp(0.0, 1.0));
                 let baseline = oy + PAD_T + plot_h;
 
-                // 半透明面积：直接改 Rgba.a，仍走同一个 paint_path。
+                // 面积：两层不同透明度的同色填充，形成柔和的纵向渐隐观感。
                 let mut area = PathBuilder::fill();
                 area.move_to(gpui::point(px(x_at(0)), px(baseline)));
                 for (i, v) in values.iter().enumerate() {
@@ -231,13 +219,11 @@ pub fn line_chart(labels: &[String], series: &[LineSeries], height: f32) -> Div 
                 }
                 area.line_to(gpui::point(px(x_at(values.len() - 1)), px(baseline)));
                 area.close();
-                let mut fill = rgb(*color);
-                fill.a = 0.13;
                 if let Ok(path) = area.build() {
-                    window.paint_path(path, fill);
+                    window.paint_path(path, c::tint(*color, 0.10));
                 }
 
-                let mut line = PathBuilder::stroke(px(2.0));
+                let mut line = PathBuilder::stroke(px(2.5));
                 for (i, v) in values.iter().enumerate() {
                     let p = gpui::point(px(x_at(i)), px(y_at(*v)));
                     if i == 0 {
@@ -255,18 +241,19 @@ pub fn line_chart(labels: &[String], series: &[LineSeries], height: f32) -> Div 
     .w(px(W))
     .h(px(height));
 
-    // 日期轴只挑 5 个刻度，避免 90 天时挤成一团。
+    // 日期轴只挑 5 个刻度，避免 180 天时挤成一团。
     let picks = axis_labels(labels, 5);
     let axis = div()
         .flex()
         .flex_row()
         .w(px(W))
-        .children(picks.into_iter().map(|t| {
+        .px(px(PAD_L))
+        .children(picks.into_iter().map(|label| {
             div()
                 .flex_1()
                 .text_size(px(10.))
                 .text_color(rgb(theme::TEXT_DIM))
-                .child(t)
+                .child(label)
         }));
 
     let legend_items: Vec<(String, u32)> = series
@@ -274,7 +261,7 @@ pub fn line_chart(labels: &[String], series: &[LineSeries], height: f32) -> Div 
         .map(|s| {
             let peak = s.values.iter().cloned().fold(0.0_f32, f32::max);
             (
-                format!("{}（峰值 {:.1}{}）", s.label, peak, s.unit),
+                format!("{} · 峰值 {:.1}{}", s.label, peak, s.unit),
                 s.color,
             )
         })
@@ -283,7 +270,7 @@ pub fn line_chart(labels: &[String], series: &[LineSeries], height: f32) -> Div 
     div()
         .flex()
         .flex_col()
-        .gap(px(6.))
+        .gap(px(10.))
         .child(legend(&legend_items))
         .child(plot)
         .child(axis)
@@ -309,20 +296,19 @@ fn axis_labels(labels: &[String], count: usize) -> Vec<String> {
 pub fn stacked_bar(segments: &[(String, f32, u32)], decimals: usize, suffix: &str) -> Div {
     let total: f32 = segments.iter().map(|(_, v, _)| *v).sum();
     let total = if total <= 0.0 { 1.0 } else { total };
-    const W: f32 = 700.0;
     let suffix = suffix.to_string();
     let bar = div()
         .flex()
         .flex_row()
-        .w(px(W))
-        .h(px(26.))
+        .w_full()
+        .h(px(18.))
         .overflow_hidden()
-        .rounded(px(5.))
+        .rounded(px(9.))
         .bg(rgb(theme::INPUT))
         .children(segments.iter().map(|(_, v, color)| {
             div()
                 .h_full()
-                .w(px((v / total * W).max(0.0)))
+                .w(relative((v / total).clamp(0.0, 1.0)))
                 .bg(rgb(*color))
         }));
     let legend_items: Vec<(String, u32)> = segments
@@ -330,7 +316,7 @@ pub fn stacked_bar(segments: &[(String, f32, u32)], decimals: usize, suffix: &st
         .map(|(name, v, color)| {
             let pct = v / total * 100.0;
             (
-                format!("{} {:.*}{}（{:.0}%）", name, decimals, v, suffix, pct),
+                format!("{} {:.*}{} · {:.0}%", name, decimals, v, suffix, pct),
                 *color,
             )
         })
@@ -338,7 +324,7 @@ pub fn stacked_bar(segments: &[(String, f32, u32)], decimals: usize, suffix: &st
     div()
         .flex()
         .flex_col()
-        .gap(px(10.))
+        .gap(px(12.))
         .child(bar)
         .child(legend(&legend_items))
 }
@@ -349,22 +335,16 @@ pub struct HeatColumn {
     pub cells: Vec<u8>,
 }
 
-/// 颜色按强度从卡片底色渐变到 `base`。
+/// 颜色按强度从轨道底色渐变到 `base`。
 fn heat_color(base: u32, level: u8) -> u32 {
     let t = match level {
-        0 => return theme::INPUT,
+        0 => return theme::TRACK,
         1 => 0.25,
         2 => 0.45,
         3 => 0.7,
         _ => 1.0,
     };
-    let mix = |a: u32, b: u32, shift: u32| -> u32 {
-        let av = (a >> shift) & 0xff;
-        let bv = (b >> shift) & 0xff;
-        let v = av as f32 + (bv as f32 - av as f32) * t;
-        (v as u32) << shift
-    };
-    mix(theme::INPUT, base, 16) | mix(theme::INPUT, base, 8) | mix(theme::INPUT, base, 0)
+    mix(theme::TRACK, base, t)
 }
 
 /// 日历热力图：每列一周、每列 7 格，格子按 level 着色。
@@ -376,17 +356,17 @@ pub fn heatmap(columns: &[HeatColumn], base: u32) -> Div {
         div()
             .flex()
             .flex_col()
-            .gap(px(3.))
+            .gap(px(4.))
             .children(col.cells.iter().map(|lv| {
                 div()
-                    .w(px(15.))
-                    .h(px(15.))
-                    .rounded(px(3.))
+                    .w(px(14.))
+                    .h(px(14.))
+                    .rounded(px(4.))
                     .bg(rgb(heat_color(base, *lv)))
             }))
             .child(
                 div()
-                    .w(px(15.))
+                    .w(px(14.))
                     .text_size(px(9.))
                     .text_color(rgb(theme::TEXT_DIM))
                     .child(col.label.clone()),
@@ -395,12 +375,12 @@ pub fn heatmap(columns: &[HeatColumn], base: u32) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap(px(8.))
+        .gap(px(12.))
         .child(
             div()
                 .flex()
                 .flex_row()
-                .gap(px(3.))
+                .gap(px(4.))
                 .children(cells),
         )
         .child(
@@ -417,9 +397,9 @@ pub fn heatmap(columns: &[HeatColumn], base: u32) -> Div {
                 )
                 .children((0..=4).map(|lv| {
                     div()
-                        .w(px(15.))
-                        .h(px(15.))
-                        .rounded(px(3.))
+                        .w(px(14.))
+                        .h(px(14.))
+                        .rounded(px(4.))
                         .bg(rgb(heat_color(base, lv)))
                 }))
                 .child(
@@ -481,7 +461,7 @@ mod tests {
     fn heat_color_is_not_black_and_increases() {
         let c0 = heat_color(theme::GREEN, 0);
         let c4 = heat_color(theme::GREEN, 4);
-        assert_eq!(c0, theme::INPUT);
+        assert_eq!(c0, theme::TRACK);
         assert_eq!(c4, theme::GREEN);
         assert_ne!(c0, c4);
     }

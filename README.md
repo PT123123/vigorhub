@@ -21,10 +21,10 @@
 - 🚀 **首次运行默认开机自启**（写入注册表 `Run` 键）；界面右上角可关闭，之后永久尊重用户选择
 - 🌐 局域网同步（LAN sync）：桌面常驻 HTTP 伴随服务器接收手机推送，同时可主动「拉取」手机数据；参考 LocalSend 的 UDP 组播发现 + Quire 的伴随服务器模型
 - ⏱️ **ActivityWatch 使用数据接入**：桌面使用数据由 aw-qtui 内嵌 relay 推送（`Snapshot.aw`），手机 ActivityWatch 走 adb 端口转发拉取；AFK 自动裁剪、增量幂等，无需改动 ActivityWatch 本身
-- 🌙 深色主题：配色集中在 `src/ui/theme.rs`，Windows 原生标题栏也强制沉浸暗色
+- 🌙 **深空玻璃界面**：墨蓝近黑底 + 薄荷青 / 电光蓝双主色，大圆角浮层卡片、细描边、分段控件与真开关；配色与视觉尺度集中在 `src/ui/theme.rs`，可复用视觉组件集中在 `src/ui/components.rs`，Windows 原生标题栏也强制沉浸暗色
 - 🎨 自带应用图标：exe / 任务栏 / 托盘 / 侧边栏共用同一套「心电波形」图案
 - 🛠️ 提供 `just` 任务（`build` / `run` / `clean` / `test` / `icon` / `release` / `bump-version` / `deploy-workshop` / `run-workshop`），部署到版本化目录 `C:\workshop\health-motion-<版本>`
-- 🧪 内置 84 个单元测试覆盖数据解析、去重合并、来源标注、端口顺延、自动同步、图表聚合、ActivityWatch 接入与事件分页翻页逻辑
+- 🧪 内置 86 个单元测试覆盖数据解析、去重合并、来源标注、端口顺延、自动同步、图表聚合、ActivityWatch 接入与事件分页翻页逻辑
 
 ---
 
@@ -231,6 +231,13 @@ Windows 的动态端口范围可能被改成从 `1024` 起（本机即如此）�
 **首次运行默认开启自启**（`needs_default_enable`：仅当「用户从未设置过」且「注册表没有条目」），
 用户显式开关过之后不再自动改动；指向其它位置的自定义路径一律不动。
 
+**旧版本实例退出**也在程序内处理：`src/instance.rs::retire_legacy_instances` 在启动最早期枚举
+顶层窗口，找出 exe 同名但目录不同的旧实例，向它的窗口投递 `WM_CLOSE`，等它走完
+`on_app_quit`（停 LAN / AW 线程、注销托盘）退出后才继续读状态、开窗口；最多等 8 秒，
+超时只警告、**绝不 `TerminateProcess`**。只依赖 Windows 标准消息，所以旧版本没带这段
+代码也能正常响应。因此无论 `just run`（debug）还是 `just run-workshop`，都无需先手动
+从托盘退出旧版，也不会出现两个实例抢端口、托盘和 `state.json`。
+
 > 手机端「手填桌面地址」只作为组播失败时的回退，默认端口 `18765`。如果桌面因端口冲突
 > 顺延到了别的端口，以组播宣告里的真实端口为准，或按「局域网」页面显示的实际端口填写。
 
@@ -323,7 +330,7 @@ cargo test
 1. 启动应用。**首次运行会自动开启开机自启**，无需手动设置（不想要就在顶栏关掉，之后不会被改回来）。
 2. 手机端 app（新版，默认 LAN 模式）与电脑连同一 WiFi。顶栏「自动发现」会从「等待手机上线…」变成「已发现 N 台设备」，后台随即自动拉取数据——**不用点按钮、不用填 IP**。
 3. 想立刻刷新就点「立即同步」（或托盘右键 → 立即同步）；「自动同步：开/关」控制后台定时拉取。
-4. 左侧切换标签页：概览 / **图表** / 训练 / 手环 / 局域网 / 日志。
+4. 左侧分组导航切换页面：**数据**（概览 / 数据图表 / 训练记录 / 手环数据 / 使用数据）、**连接**（局域网 / 同步日志）。
 5. **局域网**标签页可启停桌面 HTTP 伴随服务器、查看已发现设备，并对单台点「拉取」。
 6. 数据自动落盘，下次打开直接回显，无需重新同步。
 
@@ -421,12 +428,17 @@ cargo test
 
 ---
 
-## 深色主题与应用图标
+## 界面设计与应用图标
 
 ![应用图标](assets/icon-256.png)
 
-**深色主题**：所有界面颜色集中在 `src/ui/theme.rs`（统一写 `rgb(theme::XXX)`），按
-「窗口底 → 侧栏 / 顶栏 → 卡片 → 悬停」四层递进；状态色、图表色、输入框、日志都做了暗色适配。
+**「深空玻璃」设计系统**：界面按「窗口底 → 侧栏 / 顶栏 → 卡片 → 悬停」四层表面递进，
+底色近黑略带蓝紫，主色为薄荷青（在线 / 健康）与电光蓝（数据 / 操作）。所有颜色、圆角与间距
+集中在 `src/ui/theme.rs`（统一写 `rgb(theme::XXX)`），可复用积木集中在 `src/ui/components.rs`：
+卡片、页面标题区、状态胶囊、真开关、分段控件、表格行、空状态、KPI 卡。图表组件在
+`src/ui/charts.rs`，七个页面在 `src/ui/app.rs` 里统一按「眉标 → 大标题 → 说明 → 卡片内容」组装。
+主按钮与概览 hero 用 GPUI 原生线性渐变，侧栏选中态是淡蓝底 + 薄荷竖条（不再是整块亮色）。
+
 GPUI 在 Windows 上按系统外观绘制原生标题栏，因此额外用 `src/dark_titlebar.rs` 调用
 `DwmSetWindowAttribute(DWMWA_USE_IMMERSIVE_DARK_MODE)` 强制暗色，浅色系统下也不会顶一条亮标题栏。
 
@@ -436,7 +448,7 @@ GPUI 在 Windows 上按系统外观绘制原生标题栏，因此额外用 `src/
 | --- | --- | --- | --- |
 | exe 文件本身 | `assets/app.ico` | `build.rs` + `winresource` 编进 PE 资源 | 资源管理器、任务管理器、任务栏、Alt-Tab |
 | 系统托盘 | `assets/tray.rgba`（32×32 原始 RGBA） | `include_bytes!` 编进二进制 | 运行时通知区 |
-| 界面侧边栏 | `assets/icons/*.svg` | `src/ui/assets.rs` 内嵌为 GPUI `AssetSource` | 窗口里的 logo 与 6 个标签页 |
+| 界面侧边栏 | `assets/icons/*.svg` | `src/ui/assets.rs` 内嵌为 GPUI `AssetSource` | 窗口里的 logo、7 个导航项与同步按钮图标 |
 
 - `assets/app.ico` 由 `tools/make_icon.py` 用**纯 Python 标准库**绘制（不需要 Pillow）：深色圆角方块 + 青绿→蓝渐变心电波形，导出 16 / 24 / 32 / 48 / 64 / 128 / 256 七个尺寸（小尺寸 DIB、256 PNG）。
 - 改图案后跑 `just icon`（或 `python tools/make_icon.py`）重新生成；`just release` / `just deploy-workshop` 会在构建前自动刷新，避免「改了绘制脚本、exe 里却还是旧图标」。
@@ -489,6 +501,7 @@ src/
 ├── adb.rs             # WiFi ADB 传输层（仅作 gymbuddy 补充链路）
 ├── datastore.rs       # 手写 protobuf 解码器（PreferenceMap）
 ├── autostart.rs       # 开机自启（默认开启决策 + 注册表 Run 键 + 路径校正）
+├── instance.rs        # 单实例升级握手（旧版本实例优雅退出）
 ├── tray.rs            # 系统托盘（图标 / 菜单 / 跨线程调度主窗口）
 ├── lan.rs             # 局域网同步（组播发现 + HTTP 伴随服务器 + 自动同步 + 端口顺延）
 ├── sources/
@@ -497,10 +510,11 @@ src/
 ├── store.rs           # 本地 JSON 持久化
 ├── sync.rs            # WiFi ADB 补充同步编排
 └── ui/
-    ├── app.rs         # 主界面（侧栏 / 顶栏自动发现 / 概览 / 手环 / 局域网 / 日志 / 图表入口）
-    ├── charts.rs      # 通用图表（折线 canvas / 柱状 / 堆叠占比 / 热力图 / 卡片）
+    ├── app.rs         # 主界面（分组侧栏 / 顶栏状态与开关 / 七个页面 / 图表入口）
+    ├── components.rs  # 设计系统：卡片 / 标题 / 胶囊 / 开关 / 分段控件 / 表格 / 空状态
+    ├── charts.rs      # 通用图表（折线 canvas / 带轨道条形 / 堆叠占比 / 热力图 / KPI 卡）
     ├── dashboard.rs   # 多视图仪表盘（5 视图 × 4 范围 + 按自然日聚合）
-    ├── theme.rs       # 深色配色常量
+    ├── theme.rs       # 深空玻璃配色常量、语义色、渐变端点与视觉尺度
     ├── assets.rs      # 内嵌 SVG 图标资源
     └── text_input.rs  # 通用单行输入框（手填 IP 已移除，组件保留备用）
 ```
@@ -511,7 +525,7 @@ tools/
 build.rs                 # 构建期把 app.ico 与版本号写进 exe 资源
 justfile                 # 任务运行器：build/run/clean/test/icon/release/bump-version/deploy-workshop/run-workshop
 
-运行 `cargo test` 当前有 84 个单元测试，覆盖数据解析、去重合并、睡眠小时/跨天时刻格式化、
+运行 `cargo test` 当前有 86 个单元测试，覆盖数据解析、去重合并、睡眠小时/跨天时刻格式化、
 端口顺延、自动同步限频、默认自启决策、推送来源归属、组播宣告筛选（`aw` / `phone` 收、
 `desktop` 与自身指纹丢）、跨仓库指纹命名空间、真 socket 拉取 AW 快照、
 AW 事件分页翻页（闭区间 `end`、同毫秒并列按 id 去重、页数上限告警不静默）、
