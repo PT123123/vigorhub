@@ -23,7 +23,7 @@
 - ⏱️ **ActivityWatch 使用数据接入**：桌面使用数据由 aw-qtui 内嵌 relay 推送（`Snapshot.aw`），手机 ActivityWatch 走 adb 端口转发拉取；AFK 自动裁剪、增量幂等，无需改动 ActivityWatch 本身
 - 🌙 **深空玻璃界面**：墨蓝近黑底 + 薄荷青 / 电光蓝双主色，大圆角浮层卡片、细描边、分段控件与真开关；配色与视觉尺度集中在 `src/ui/theme.rs`，可复用视觉组件集中在 `src/ui/components.rs`，Windows 原生标题栏也强制沉浸暗色
 - 🎨 自带应用图标：exe / 任务栏 / 托盘 / 侧边栏共用同一套「心电波形」图案
-- 🛠️ 提供 `just` 任务（`build` / `run` / `clean` / `test` / `icon` / `release` / `bump-version` / `deploy-workshop` / `run-workshop`），部署到版本化目录 `C:\workshop\vigorhub-<版本>`
+- 🛠️ 提供 `just` 任务（`build` / `run` / `clean` / `test` / `icon` / `release` / `bump-version` / `deploy` / `run-workshop`），部署到版本化目录 `C:\workshop\vigorhub-<版本>`
 - 🧪 内置 88 个单元测试覆盖数据解析、去重合并、来源标注、端口顺延、自动同步、图表聚合、ActivityWatch 接入与事件分页翻页逻辑
 
 ---
@@ -318,7 +318,7 @@ just clean              # 清理 target/
 just icon               # 重新生成应用图标（app.ico / tray.rgba / icon-256.png）
 just release            # 优化构建 → target/release/vigorhub.exe
 just bump-version       # 把 Cargo.toml 的 patch 版本号 +1
-just deploy-workshop    # PATCH +1 → release 构建 → 部署到 C:\workshop\vigorhub-<版本>
+just deploy             # PATCH +1 → release 构建 → 部署到 C:\workshop\vigorhub-<版本>
 just run-workshop       # 启动 C:\workshop 下版本号最新的那份（不重新构建）
 ```
 
@@ -330,9 +330,15 @@ cargo run
 cargo test
 ```
 
-### deploy-workshop
+### deploy
 
-与其他 Windows 应用（`slidetrace` / `aura` / `flowtary` / `taskinformer`）保持同一套约定：
+`just deploy` = 把 release 构建产物发布到**带版本号的目录**
+`C:\workshop\vigorhub-<版本>\vigorhub.exe`：每次把 `Cargo.toml` 的 patch 位 +1
+（例如 `0.1.5 → 0.1.6`），用新版本构建，再拷进同名目录。只发布二进制，不启动程序、
+不碰 `%LOCALAPPDATA%` 里的用户数据；`target/release` 里的产物保留（是拷贝不是剪切，
+与其它应用一致）。`deploy-workshop` 是保留的旧命令名，等价于 `just deploy`。
+
+与其它 Windows 应用（`slidetrace` / `aura` / `flowtary` / `taskinformer`）保持同一套约定：
 
 1. **构建前**先推进 `Cargo.toml` 的 patch 版本号（`0.1.0 → 0.1.1`）——版本号是编译期常量，
    被 `winresource` 写进 PE 的 `FileVersion`。若「先构建、再 bump、再拷贝」，目录名会与
@@ -477,7 +483,7 @@ GPUI 在 Windows 上按系统外观绘制原生标题栏，因此额外用 `src/
 | 界面侧边栏 | `assets/icons/*.svg` | `src/ui/assets.rs` 内嵌为 GPUI `AssetSource` | 窗口里的 logo、7 个导航项与同步按钮图标 |
 
 - `assets/app.ico` 由 `tools/make_icon.py` 用**纯 Python 标准库**绘制（不需要 Pillow）：深色圆角方块 + 青绿→蓝渐变心电波形，导出 16 / 24 / 32 / 48 / 64 / 128 / 256 七个尺寸（小尺寸 DIB、256 PNG）。
-- 改图案后跑 `just icon`（或 `python tools/make_icon.py`）重新生成；`just release` / `just deploy-workshop` 会在构建前自动刷新，避免「改了绘制脚本、exe 里却还是旧图标」。
+- 改图案后跑 `just icon`（或 `python tools/make_icon.py`）重新生成；`just release` / `just deploy` 会在构建前自动刷新，避免「改了绘制脚本、exe 里却还是旧图标」。
 - exe 图标是**构建期静态资源**，运行期 API 改不了它。核验是否真内嵌：`python tools/verify_icon.py`（纯解析 PE 资源目录，列出 `RT_GROUP_ICON` / `RT_ICON` 条目与尺寸）。
 - 侧边栏 SVG 由 GPUI 渲染成 alpha 遮罩后用 `text_color` 上色，选中态可直接换色；SVG 里画什么颜色无所谓，只取形状。
 
@@ -549,7 +555,7 @@ tools/
 ├── verify_icon.py     # 解析 PE 资源目录，核验 exe 内嵌图标
 └── deploy_workshop.py # 版本自增 / 版本化部署 / PE 版本核对（只发布二进制）
 build.rs                 # 构建期把 app.ico 与版本号写进 exe 资源
-justfile                 # 任务运行器：build/run/clean/test/icon/release/bump-version/deploy-workshop/run-workshop
+justfile                 # 任务运行器：build/run/clean/test/icon/release/bump-version/deploy/run-workshop
 
 运行 `cargo test` 当前有 88 个单元测试，覆盖数据解析、去重合并、睡眠小时/跨天时刻格式化、
 端口顺延、自动同步限频、默认自启决策、推送来源归属、组播宣告筛选（`aw` / `phone` 收、
@@ -577,4 +583,4 @@ AW 事件分页翻页（闭区间 `end`、同毫秒并列按 id 去重、页数�
 - 需要读取**调试版** App 的私有数据；release 版可能无法通过 `run-as` 读取。
 - 主要在 Windows 上测试；GPUI 为跨平台框架，但当前面向 Windows 桌面使用。
 - **托盘「隐藏窗口」** 调用的是 GPUI 的「最小化」（`minimize_window`），窗口仍会停留在任务栏；GPUI 0.2.2 未暴露真正隐藏窗口的 API，故未做「关闭即最小化到托盘」。
-- `deploy-workshop` 每次会递增 patch 版本号并提交到版本化目录；旧目录不会自动清理，长期频繁部署会累积多份 exe。
+- `deploy` 每次会递增 patch 版本号并提交到版本化目录；旧目录不会自动清理，长期频繁部署会累积多份 exe。
