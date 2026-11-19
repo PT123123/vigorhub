@@ -27,8 +27,10 @@ enum Tab {
     Training,
     Band,
     Usage,
+    Report,
     Lan,
     Log,
+    Settings,
 }
 
 impl Tab {
@@ -39,8 +41,10 @@ impl Tab {
             Tab::Training => "训练记录",
             Tab::Band => "手环数据",
             Tab::Usage => "使用数据",
+            Tab::Report => "状态报告",
             Tab::Lan => "局域网同步",
             Tab::Log => "同步日志",
+            Tab::Settings => "设置",
         }
     }
 }
@@ -88,12 +92,20 @@ impl RootView {
         self.active_tab = Tab::Usage;
         cx.notify();
     }
+    fn show_report(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.active_tab = Tab::Report;
+        cx.notify();
+    }
     fn show_lan(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.active_tab = Tab::Lan;
         cx.notify();
     }
     fn show_log(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.active_tab = Tab::Log;
+        cx.notify();
+    }
+    fn show_settings(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.active_tab = Tab::Settings;
         cx.notify();
     }
 
@@ -208,6 +220,21 @@ impl RootView {
         });
     }
 
+    /// 一次性放行局域网端口：之后换版本不再触发 Windows 防火墙询问。
+    fn allow_firewall(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let result = crate::firewall::request_elevated();
+        self.model.update(cx, |m, cx| {
+            match &result {
+                Ok(_) => m.log(
+                    "info",
+                    "已请求管理员权限添加端口规则；在系统提示里点「是」后长期生效，之后换版本不再询问",
+                ),
+                Err(e) => m.log("error", format!("请求管理员权限失败：{e}")),
+            }
+            cx.notify();
+        });
+    }
+
     /// 启动 / 停止局域网伴随服务器。
     fn toggle_lan_server(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         let (enabled, port) = {
@@ -304,11 +331,17 @@ impl Render for RootView {
                             .when(self.active_tab == Tab::Usage, |d| {
                                 d.child(self.render_usage(&model))
                             })
+                            .when(self.active_tab == Tab::Report, |d| {
+                                d.child(self.render_report(&model, cx))
+                            })
                             .when(self.active_tab == Tab::Lan, |d| {
                                 d.child(self.render_lan(&model, cx))
                             })
                             .when(self.active_tab == Tab::Log, |d| {
                                 d.child(self.render_log(&model))
+                            })
+                            .when(self.active_tab == Tab::Settings, |d| {
+                                d.child(self.render_settings(&model, cx))
                             }),
                     ),
             )
@@ -461,6 +494,20 @@ impl RootView {
                         cx.listener(Self::show_usage),
                     )),
             )
+            .child(div().px(px(20.)).py(px(12.)).child(c::group_label("推送")))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .px(px(12.))
+                    .children(self.tab_button(
+                        "icons/report.svg",
+                        "状态报告",
+                        self.active_tab == Tab::Report,
+                        cx.listener(Self::show_report),
+                    )),
+            )
             .child(div().px(px(20.)).pt(px(20.)).pb(px(8.)).child(c::group_label("连接")))
             .child(
                 div()
@@ -479,6 +526,20 @@ impl RootView {
                         "同步日志",
                         self.active_tab == Tab::Log,
                         cx.listener(Self::show_log),
+                    )),
+            )
+            .child(div().px(px(20.)).pt(px(20.)).pb(px(8.)).child(c::group_label("系统")))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .px(px(12.))
+                    .children(self.tab_button(
+                        "icons/settings.svg",
+                        "设置",
+                        self.active_tab == Tab::Settings,
+                        cx.listener(Self::show_settings),
                     )),
             )
             .child(div().flex_1())
@@ -617,11 +678,13 @@ impl RootView {
                     .items_center()
                     .gap(px(12.))
                     .child(self.toggle_control(
+                        "auto-sync",
                         "自动同步",
                         crate::lan::auto_sync(),
                         cx.listener(Self::toggle_auto_sync),
                     ))
                     .child(self.toggle_control(
+                        "autostart",
                         "开机自启",
                         m.auto_start,
                         cx.listener(Self::toggle_autostart),
@@ -642,15 +705,16 @@ impl RootView {
             )
     }
 
-    /// 「文字 + 真开关」的可点击整行。
+    /// 「文字 + 真开关」的可点击整行。`label` 为空时只渲染开关（设置页的行已有标题）。
     fn toggle_control(
         &self,
+        id: &str,
         label: &str,
         enabled: bool,
         on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> impl gpui::IntoElement {
         div()
-            .id(SharedString::from(format!("toggle-{label}")))
+            .id(SharedString::from(format!("toggle-{id}")))
             .flex()
             .flex_row()
             .items_center()
@@ -661,16 +725,18 @@ impl RootView {
             .hover(|s| s.bg(rgb(theme::CARD_HOVER)))
             .cursor_pointer()
             .on_click(on_click)
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(if enabled {
-                        rgb(theme::TEXT)
-                    } else {
-                        rgb(theme::TEXT_MUTED)
-                    })
-                    .child(label.to_string()),
-            )
+            .when(!label.is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(if enabled {
+                            rgb(theme::TEXT)
+                        } else {
+                            rgb(theme::TEXT_MUTED)
+                        })
+                        .child(label.to_string()),
+                )
+            })
             .child(c::toggle_switch(enabled))
     }
 
@@ -749,143 +815,238 @@ impl RootView {
     // ================================================================ 概览
 
     fn render_overview(&self, m: &AppModel) -> impl gpui::IntoElement {
-        let total_records = m.records.len();
-        let total_notes = m.notes.len();
-        let total_sleep = m.sleeps.len();
-        let total_hr = m.hr_samples.len();
-        let total_measure = m.measures.len();
-        let avg_sleep_hours = if m.sleeps.is_empty() {
-            0.0
-        } else {
-            m.sleeps.iter().map(|s| s.hours()).sum::<f32>() / m.sleeps.len() as f32
-        };
-        let last_sleep = m.sleeps.iter().max_by_key(|s| s.epoch_day);
+        use std::collections::BTreeMap;
 
-        let mut cards: Vec<Div> = vec![
-            stat_card("训练记录", total_records as f32, rgb(theme::ACCENT)),
-            stat_card("笔记", total_notes as f32, rgb(theme::PURPLE)),
-            stat_card("睡眠晚数", total_sleep as f32, rgb(theme::GREEN)),
-            stat_card_text("平均睡眠", format!("{avg_sleep_hours:.1} 小时"), rgb(theme::GREEN)),
-            stat_card("心率样本", total_hr as f32, rgb(theme::ORANGE)),
-            stat_card("心率测量", total_measure as f32, rgb(theme::RED)),
+        // 主页训练部位配色：胸 / 背 / 腿各一色，腹 / 肩各一色。
+        const PART_COLORS: &[(&str, u32)] = &[
+            ("胸", theme::ACCENT),
+            ("背", theme::PURPLE),
+            ("腿", theme::ORANGE),
+            ("腹", theme::CYAN),
+            ("肩", theme::PINK),
         ];
-        if let Some(s) = last_sleep {
-            cards.push(stat_card_text("最近一晚", s.hours_label(), rgb(theme::MINT)));
-            cards.push(stat_card_text("起止时刻", s.range_label(), rgb(theme::TEXT_MUTED)));
-        }
-        // 今日屏幕时间（ActivityWatch 使用数据，AFK 已裁剪）
-        let today = crate::model::today_epoch_day();
-        cards.push(stat_card_text(
-            "今日屏幕时间",
-            AppUsage::duration_label(m.usage_seconds_on_day(today)),
-            rgb(theme::CYAN),
-        ));
 
-        let hero = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(20.))
-            .p(px(22.))
-            .rounded(px(theme::R_CARD))
-            .bg(c::gradient(theme::HERO_FROM, theme::HERO_TO))
-            .border_1()
-            .border_color(rgb(theme::STROKE))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(9.))
-                    .child(c::eyebrow("本地优先 · 数据不上云"))
-                    .child(
-                        div()
-                            .text_size(px(21.))
-                            .font_weight(FontWeight::BOLD)
-                            .child("你的健康数据，都在这台电脑上"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(rgb(theme::TEXT_MUTED))
-                            .child("同一 WiFi 下自动发现手机并定期同步，训练、睡眠、心率与屏幕时间归一到本地。"),
+        let today = crate::model::today_epoch_day();
+
+        // ---- 睡眠：每晚一个钟面，放在最上面；手环不一定准，设备活动用来交叉验证 ----
+        // 推算口径：电脑取 ActivityWatch 当天最长的一段 afk（3–16 小时），
+        // 手机取「最后一次用手机 → 早上第一次用手机」之间的夜间空档（同样 3–16 小时）。
+        // 两者都有时优先手机（见 `screen_sleep_entry_on_day`），范围太离谱的在 aw.rs 里就滤掉了。
+        let screen_window = |day: i64| -> Option<((i64, i64), &'static str)> {
+            m.screen_sleep_entry_on_day(day).map(|d| {
+                (
+                    (
+                        crate::model::local_minutes_of_day(d.start_ms),
+                        crate::model::local_minutes_of_day(d.end_ms),
                     ),
+                    d.sleep_source_label(),
+                )
+            })
+        };
+        let mut sleep_tiles: Vec<Div> = Vec::new();
+        // 最近 7 天里有手环或屏幕数据的先取；不够 7 个再往前补最近的手环夜，
+        // 避免手环停更几天后主页空掉。
+        let mut days: Vec<i64> = (0..7i64)
+            .map(|back| today - back)
+            .filter(|day| {
+                m.sleeps
+                    .iter()
+                    .any(|s| s.epoch_day == *day && s.has_clock_range())
+                    || screen_window(*day).is_some()
+            })
+            .collect();
+        if days.len() < 7 {
+            let mut older: Vec<i64> = m
+                .sleeps
+                .iter()
+                .filter(|s| s.has_clock_range())
+                .map(|s| s.epoch_day)
+                .filter(|d| !days.contains(d))
+                .collect();
+            older.sort_unstable();
+            older.dedup();
+            for day in older.into_iter().rev() {
+                if days.len() >= 7 {
+                    break;
+                }
+                days.push(day);
+            }
+        }
+        days.sort_unstable();
+        for day in days {
+            let band = m
+                .sleeps
+                .iter()
+                .find(|s| s.epoch_day == day && s.has_clock_range())
+                .map(|s| (s.bed_minutes, s.wake_minutes));
+            let (screen, screen_label) = match screen_window(day) {
+                Some((range, label)) => (Some(range), label),
+                None => (None, "屏幕推算"),
+            };
+            sleep_tiles.push(crate::ui::charts::sleep_clock_tile(
+                &epoch_day_to_date(day),
+                band,
+                screen,
+                screen_label,
+                88.,
+            ));
+        }
+        let sleep_body: Div = if sleep_tiles.is_empty() {
+            c::empty_state(
+                "还没有睡眠数据",
+                "同步手环或 ActivityWatch 后这里会自动画出每晚的睡眠区间",
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_end()
-                    .gap(px(9.))
-                    .child(c::pill(
-                        format!("{} 台设备在线", m.peers.len()),
-                        theme::MINT,
-                        true,
-                    ))
-                    .child(c::pill(
-                        format!("{} 条训练 / {} 晚睡眠", total_records, total_sleep),
-                        theme::ACCENT,
-                        true,
-                    )),
-            );
+        } else {
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(14.))
+                .children(sleep_tiles)
+        };
+
+        // ---- 训练部位日历：最近 26 周，练过的日子按当天主要部位涂色 ----
+        let mut by_day: BTreeMap<String, BTreeMap<&str, usize>> = BTreeMap::new();
+        for r in &m.records {
+            if r.date.is_empty() {
+                continue;
+            }
+            if let Some(part) = r.part.as_deref().filter(|p| !p.is_empty()) {
+                *by_day
+                    .entry(r.date.clone())
+                    .or_default()
+                    .entry(part)
+                    .or_insert(0) += 1;
+            }
+        }
+        let color_for = |iso: &str| -> Option<u32> {
+            let counts = by_day.get(iso)?;
+            let mut best: Option<(usize, u32)> = None;
+            for (part, color) in PART_COLORS {
+                if let Some(n) = counts.get(part) {
+                    // 严格大于：同一天多个部位时按上面的优先级取第一个。
+                    if best.map(|(bn, _)| *n > bn).unwrap_or(true) {
+                        best = Some((*n, *color));
+                    }
+                }
+            }
+            best.map(|(_, color)| color)
+        };
+        let weekday = (today + 3).rem_euclid(7); // 周一 = 0
+        let this_monday = today - weekday;
+        const WEEKS: i64 = 26;
+        let first_monday = this_monday - 7 * (WEEKS - 1);
+        let mut columns: Vec<Vec<crate::ui::charts::CalCell>> = Vec::new();
+        for w in 0..WEEKS {
+            let mut col = Vec::with_capacity(7);
+            for i in 0..7 {
+                let day = first_monday + w * 7 + i;
+                let future = day > today;
+                col.push(crate::ui::charts::CalCell {
+                    epoch_day: day,
+                    color: if future {
+                        None
+                    } else {
+                        color_for(&crate::model::epoch_day_to_iso(day))
+                    },
+                    future,
+                });
+            }
+            columns.push(col);
+        }
+        // 月份标签：每列在包含 1 号的那周标一次；第一列无条件标当前月，避免开头没日期。
+        let month_labels: Vec<Option<String>> = (0..WEEKS)
+            .map(|w| {
+                let monday = first_monday + w * 7;
+                let day = if w == 0 {
+                    Some(monday)
+                } else {
+                    (0..7)
+                        .map(|i| monday + i)
+                        .find(|d| *d <= today && crate::model::epoch_day_to_iso(*d).ends_with("-01"))
+                };
+                day.map(|d| {
+                    let iso = crate::model::epoch_day_to_iso(d);
+                    format!("{}月", iso[5..7].trim_start_matches('0'))
+                })
+            })
+            .collect();
+        let legend_items: Vec<(String, u32)> = PART_COLORS
+            .iter()
+            .map(|(name, color)| (name.to_string(), *color))
+            .collect();
+
+        // ---- 上次练某个部位是几天前 ----
+        let mut last_by_part: BTreeMap<&str, &str> = BTreeMap::new();
+        for r in &m.records {
+            if r.date.is_empty() {
+                continue;
+            }
+            if let Some(part) = r.part.as_deref().filter(|p| !p.is_empty()) {
+                last_by_part
+                    .entry(part)
+                    .and_modify(|d| {
+                        if r.date.as_str() > *d {
+                            *d = r.date.as_str();
+                        }
+                    })
+                    .or_insert(r.date.as_str());
+            }
+        }
+        let date_to_epoch = |d: &str| -> Option<i64> {
+            if d.len() < 10 {
+                return None;
+            }
+            Some(crate::model::ymd_to_epoch_day(
+                d[..4].parse().ok()?,
+                d[5..7].parse().ok()?,
+                d[8..10].parse().ok()?,
+            ))
+        };
+        let last_rows: Vec<Div> = PART_COLORS
+            .iter()
+            .filter_map(|(part, color)| {
+                let date = *last_by_part.get(part)?;
+                let days = date_to_epoch(date).map(|d| today - d);
+                let label = match days {
+                    Some(0) => "今天".to_string(),
+                    Some(1) => "昨天".to_string(),
+                    Some(d) if d > 0 => format!("{d} 天前"),
+                    _ => date.to_string(),
+                };
+                Some(c::pill(format!("{part} · {label}"), *color, true))
+            })
+            .collect();
+        let last_body: Div = if last_rows.is_empty() {
+            c::empty_state("还没有训练记录", "练过一次之后这里会显示各部位上次是几天前")
+        } else {
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(10.))
+                .children(last_rows)
+        };
 
         div()
             .flex()
             .flex_col()
             .gap(px(20.))
-            .child(c::page_header(
-                "概览",
-                "训练 / 睡眠 / 心率 / 屏幕时间，一眼看清本机全部健康数据",
-            ))
-            .child(hero)
+            .child(c::page_header("概览", ""))
+            .child(c::eyebrow("睡眠"))
+            .child(c::surface().p(px(18.)).child(sleep_body))
+            .child(c::eyebrow("训练部位"))
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(14.))
-                    .children(cards),
+                c::surface()
+                    .p(px(18.))
+                    .child(crate::ui::charts::part_calendar(
+                        &columns,
+                        &month_labels,
+                        &legend_items,
+                    )),
             )
-            .child(self.recent_training_chart(m))
-            .child(self.sleep_chart(m))
-            .child(self.sleep_list(m))
-    }
-
-    fn recent_training_chart(&self, m: &AppModel) -> impl gpui::IntoElement {
-        // 按训练日聚合记录数，取最近的 14 天
-        use std::collections::BTreeMap;
-        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-        for r in &m.records {
-            if !r.date.is_empty() {
-                *counts.entry(r.date.clone()).or_insert(0) += 1;
-            }
-        }
-        let rows: Vec<(String, f32)> = counts
-            .into_iter()
-            .rev()
-            .take(14)
-            .map(|(d, count)| (d, count as f32))
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        section("最近训练 · 按训练日", bars(&rows, theme::ACCENT))
-    }
-
-    fn sleep_chart(&self, m: &AppModel) -> impl gpui::IntoElement {
-        // 按 epochDay 取最近 14 晚，纵轴一律用小时。
-        let mut sleeps = m.sleeps.clone();
-        sleeps.sort_by_key(|s| s.epoch_day);
-        let rows: Vec<(String, f32)> = sleeps
-            .iter()
-            .rev()
-            .take(14)
-            .map(|s| (epoch_day_to_date(s.epoch_day), s.hours()))
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        section("最近睡眠 · 小时", bars_fmt(&rows, theme::GREEN, 1, "h"))
+            .child(c::eyebrow("上次训练"))
+            .child(last_body)
     }
 
     /// 每晚睡眠明细：表格化，时长用小时并写清「哪天几点 → 哪天几点」。
@@ -1292,6 +1453,481 @@ impl RootView {
                 "单位：小时",
                 bars_fmt(&source_rows, theme::MINT, 1, "h"),
             ))
+    }
+
+    // ================================================================ 状态报告
+
+    /// 切换「自动推送状态报告」。
+    fn toggle_report(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let model = self.model.clone();
+        model.update(cx, |m, cx| {
+            let on = !m.report_enabled;
+            m.report_enabled = on;
+            crate::report_push::set_enabled(on);
+            m.log(
+                "info",
+                format!("状态报告自动推送已{}", if on { "开启" } else { "关闭" }),
+            );
+            let _ = store::save(m);
+            cx.notify();
+        });
+    }
+
+    /// 设置推送间隔（天）。间隔同时决定「多久推一次」与「报告覆盖多少天」。
+    fn set_report_interval(
+        &mut self,
+        days: i64,
+        _: &ClickEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let model = self.model.clone();
+        model.update(cx, |m, cx| {
+            m.report_interval_days = days.clamp(1, 30);
+            crate::report_push::set_interval_days(days);
+            m.log("info", format!("状态报告推送间隔改为 {days} 天"));
+            let _ = store::save(m);
+            cx.notify();
+        });
+    }
+
+    /// 立刻推一次，不用等间隔到点。
+    fn push_report_now(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let model = self.model.clone();
+        model.update(cx, |m, cx| {
+            let interval = m.report_interval_days;
+            let report =
+                crate::report::build_report(m, interval, crate::model::today_epoch_day());
+            if !report.has_data {
+                m.log("warn", "最近这段时间还没有数据，生成不了状态报告");
+                cx.notify();
+                return;
+            }
+            crate::report_push::deliver(m, report, true);
+            let _ = store::save(m);
+            cx.notify();
+        });
+    }
+
+    fn render_report(&self, m: &AppModel, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        let interval = m.report_interval_days.clamp(1, 30);
+        let enabled = m.report_enabled;
+        let last_push = m.report_last_push_at.clone().unwrap_or_else(|| "还没推送过".into());
+        // 下次推送日 = 上次推送日 + 间隔；还没推过就是「随时（下次检查时）」。
+        let next_push = match m.report_last_push_day {
+            Some(d) => {
+                let due = d + interval;
+                let today = crate::model::today_epoch_day();
+                if due <= today {
+                    "到点后会推送".to_string()
+                } else {
+                    format!("{}（还有 {} 天）", epoch_day_to_date(due), due - today)
+                }
+            }
+            None => "随时（下次检查时推送）".to_string(),
+        };
+
+        // 间隔选择：3 / 5 / 7 / 14 天。
+        let interval_buttons: Vec<_> = [3i64, 5, 7, 14]
+            .iter()
+            .map(|d| {
+                let days = *d;
+                c::segment(format!("{days} 天"), days == interval)
+                    .id(SharedString::from(format!("report-interval-{days}")))
+                    .on_click(cx.listener(
+                        move |view: &mut RootView,
+                              evt: &ClickEvent,
+                              win: &mut Window,
+                              cx: &mut Context<Self>| {
+                            view.set_report_interval(days, evt, win, cx);
+                        },
+                    ))
+            })
+            .collect();
+
+        // 设置卡：图标 + 说明 + 开关 + 立即推送。
+        let setup_card = c::surface()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(16.))
+            .p(px(18.))
+            .child(c::icon_tile(
+                "icons/report.svg",
+                if enabled { theme::MINT } else { theme::TEXT_DIM },
+                46.,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::BOLD)
+                            .child("自动推送状态报告"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child(format!(
+                                "每 {interval} 天推一次 · 报告覆盖最近 {interval} 天 · 同时发到这台电脑和手机"
+                            )),
+                    ),
+            )
+            .child(div().flex_1())
+            .child(self.toggle_control(
+                "report-enabled",
+                "启用",
+                enabled,
+                cx.listener(Self::toggle_report),
+            ))
+            .child(
+                c::primary_button("立即推送一次")
+                    .id("report-push-now")
+                    .on_click(cx.listener(Self::push_report_now)),
+            );
+
+        // 状态行：上次 / 下次 / 投递结果。
+        let status_row = c::surface()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(12.))
+            .p(px(16.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .w(px(190.))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(theme::TEXT_DIM))
+                            .child("上次推送"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::BOLD)
+                            .child(last_push),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .w(px(240.))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(theme::TEXT_DIM))
+                            .child("下次推送"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::BOLD)
+                            .child(next_push),
+                    ),
+            )
+            .child(div().flex_1())
+            .child(
+                c::pill(
+                    if enabled { "自动推送已开" } else { "自动推送已关" },
+                    if enabled { theme::MINT } else { theme::SLATE },
+                    true,
+                ),
+            )
+            .child(
+                c::pill(
+                    if m.report_pending_delivery {
+                        "手机端待送达"
+                    } else {
+                        "手机端已同步"
+                    },
+                    if m.report_pending_delivery {
+                        theme::ORANGE
+                    } else {
+                        theme::GREEN
+                    },
+                    true,
+                ),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(theme::TEXT_DIM))
+                    .child(
+                        m.report_last_delivery
+                            .clone()
+                            .unwrap_or_else(|| "还没有投递记录".into()),
+                    ),
+            );
+
+        // 最近一次报告正文。
+        let last_body = match &m.report_last {
+            None => c::empty_state(
+                "还没有生成过状态报告",
+                "到点自动推送，或点右上角「立即推送一次」",
+            ),
+            Some(r) => {
+                let lines: Vec<Div> = r
+                    .lines
+                    .iter()
+                    .map(|l| {
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(theme::TEXT))
+                            .child(l.clone())
+                    })
+                    .collect();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(theme::TEXT))
+                            .child(r.summary.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(theme::TEXT_DIM))
+                            .child(format!(
+                                "{} · 窗口 {} ~ {} · 报告编号 {}",
+                                r.title, r.window_start, r.window_end, r.report_id
+                            )),
+                    )
+                    .child(c::divider())
+                    .children(lines)
+            }
+        };
+
+        // 历史：新的在前。
+        let history_rows: Vec<Div> = m
+            .report_history
+            .iter()
+            .skip(1)
+            .take(12)
+            .map(|r| {
+                c::table_row(
+                    vec![
+                        (150.0, r.window_end.clone()),
+                        (420.0, r.summary.clone()),
+                    ],
+                    Some(theme::MINT),
+                )
+            })
+            .collect();
+        let history_body = if history_rows.is_empty() {
+            c::empty_state("还没有历史报告", "每次推送都会在这里留下一条记录")
+        } else {
+            c::table_body(history_rows)
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(20.))
+            .child(c::page_header(
+                "状态报告",
+                "每隔几天把「最近状态」推一次 · 电脑弹通知，手机也弹一条",
+            ))
+            .child(setup_card)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(theme::TEXT_DIM))
+                            .child("推送间隔"),
+                    )
+                    .child(c::segmented_shell().children(interval_buttons)),
+            )
+            .child(status_row)
+            .child(c::panel(
+                "最近一次报告",
+                m.report_last
+                    .as_ref()
+                    .map(|r| r.window_end.clone())
+                    .unwrap_or_default(),
+                last_body,
+            ))
+            .child(c::panel("历史报告", "最近 12 条", history_body))
+    }
+
+    // ================================================================ 设置
+
+    /// 设置页的一行：图标 + 标题/说明 + 开关。
+    fn setting_row(
+        &self,
+        icon: &'static str,
+        title: &str,
+        desc: String,
+        enabled: bool,
+        id: &str,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Div {
+        c::surface()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(16.))
+            .p(px(18.))
+            .child(c::icon_tile(
+                icon,
+                if enabled { theme::MINT } else { theme::TEXT_DIM },
+                42.,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(theme::TEXT))
+                            .child(title.to_string()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child(desc),
+                    ),
+            )
+            .child(div().flex_1())
+            .child(self.toggle_control(id, "", enabled, on_click))
+    }
+
+    /// 设置页：把所有后台能力集中在一处，每项都能单独关掉。
+    fn render_settings(&self, m: &AppModel, cx: &mut Context<Self>) -> impl gpui::IntoElement {
+        let auto_sync = crate::lan::auto_sync();
+        let lan_enabled = m.lan_enabled;
+        let lan_desc = if lan_enabled {
+            format!("运行中 · 监听 :{} · 手机可向本机推送数据", m.lan_port)
+        } else {
+            "已停止 · 手机无法把数据推送到本机".to_string()
+        };
+        let report_desc = format!(
+            "每 {} 天推送一次 · 同时发到这台电脑和手机",
+            m.report_interval_days.clamp(1, 30)
+        );
+        let fw_ready = crate::firewall::rules_ready();
+        let fw_desc = if fw_ready {
+            "已放行 TCP 18765-18780 / UDP 53317 · 换版本不再询问".to_string()
+        } else {
+            "按端口放行一次，之后换 exe 目录 Windows 不会再问；需要管理员权限".to_string()
+        };
+        let mut fw_action = div().flex().flex_row();
+        if fw_ready {
+            fw_action = fw_action.child(c::pill("已放行", theme::MINT, true));
+        } else {
+            fw_action = fw_action.child(
+                c::ghost_button("放行（仅一次）")
+                    .id("firewall-allow")
+                    .on_click(cx.listener(Self::allow_firewall)),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(20.))
+            .child(c::page_header(
+                "设置",
+                "所有后台能力都可以单独关掉 · 关闭后重启也保持关闭",
+            ))
+            .child(self.setting_row(
+                "icons/sync.svg",
+                "自动同步",
+                "发现手机后自动拉取快照；关掉后只能手动点「立即同步」".to_string(),
+                auto_sync,
+                "settings-auto-sync",
+                cx.listener(Self::toggle_auto_sync),
+            ))
+            .child(self.setting_row(
+                "icons/lan.svg",
+                "局域网伴随服务",
+                lan_desc,
+                lan_enabled,
+                "settings-lan-server",
+                cx.listener(Self::toggle_lan_server),
+            ))
+            .child(
+                c::surface()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(16.))
+                    .p(px(18.))
+                    .child(c::icon_tile(
+                        "icons/lan.svg",
+                        if fw_ready { theme::MINT } else { theme::ORANGE },
+                        42.,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.))
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(theme::TEXT))
+                                    .child("防火墙放行"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .child(fw_desc),
+                            ),
+                    )
+                    .child(div().flex_1())
+                    .child(fw_action),
+            )
+            .child(self.setting_row(
+                "icons/settings.svg",
+                "开机自启",
+                "登录 Windows 后自动启动 VigorHub".to_string(),
+                m.auto_start,
+                "settings-autostart",
+                cx.listener(Self::toggle_autostart),
+            ))
+            .child(self.setting_row(
+                "icons/report.svg",
+                "状态报告自动推送",
+                report_desc,
+                m.report_enabled,
+                "settings-report",
+                cx.listener(Self::toggle_report),
+            ))
+            .child(
+                c::surface().p(px(16.)).child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(theme::TEXT_DIM))
+                        .child("关闭只会停止对应动作，不会删除已经同步到本机的数据；报告推送间隔在「状态报告」页调整。"),
+                ),
+            )
     }
 
     // ================================================================ 局域网

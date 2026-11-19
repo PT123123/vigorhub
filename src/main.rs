@@ -9,9 +9,13 @@ mod aw;
 #[cfg(target_os = "windows")]
 mod dark_titlebar;
 mod datastore;
+mod firewall;
 mod instance;
 mod lan;
 mod model;
+mod notify;
+mod report;
+mod report_push;
 mod sources;
 mod store;
 mod sync;
@@ -29,6 +33,12 @@ use crate::ui::text_input::bind_keys;
 use crate::model::AppModel;
 
 fn main() {
+    // 防火墙特权子实例：只加端口规则然后立刻退出，不启动界面、不碰数据。
+    // 必须放在最前面，否则它会被当成正常实例去抢窗口和端口。
+    if std::env::args().any(|a| a == crate::firewall::HELPER_FLAG) {
+        std::process::exit(crate::firewall::run_helper());
+    }
+
     // 版本化部署每次换目录，旧 exe 从不被覆盖。先请仍在运行的旧实例走正常退出
     // 链路（释放托盘 / 端口 / 后台线程 / state.json），再读状态、开窗口，避免
     // 「跑了新版却还是旧界面」和两个实例抢同一份资源。
@@ -54,6 +64,15 @@ fn main() {
         Ok(false) => {}
         Err(e) => model.log("warn", format!("开机自启路径校正失败：{e}")),
     }
+    // 防火墙按端口放行后，换 exe 目录不会再触发「允许访问」。没放行时提示一次，
+    // 但不自动弹 UAC：由用户在「设置 → 防火墙放行」里主动点。
+    if !crate::firewall::rules_ready() {
+        model.log(
+            "warn",
+            "Windows 防火墙尚未放行局域网端口，新版本启动时可能再次询问。可在「设置 → 防火墙放行」点一次（仅需一次）",
+        );
+    }
+
     // 首次运行（或升级自没有该标记的旧版本）默认开启开机自启。
     // 用户之后在界面上手动开关过就把 autostart_configured 置 true，此后启动
     // 一律尊重用户选择，绝不擅自改回「开」。
@@ -72,6 +91,8 @@ fn main() {
     // 用注册表实际状态回填「开机自启」开关，避免界面与系统设置不一致。
     model.auto_start = crate::autostart::is_enabled();
     crate::lan::set_auto_sync(model.auto_sync);
+    // 状态报告的调度状态（间隔、上次推送时间、待重投的报告）以落盘的数据为准。
+    crate::report_push::init(&model);
     // 「已配置」标记必须落盘，否则每次启动都会被当成首次运行。
     let _ = store::save(&model);
 
@@ -85,6 +106,7 @@ fn main() {
             cx.on_app_quit(|_| async {
                 crate::lan::shutdown();
                 crate::aw::shutdown();
+                crate::report_push::shutdown();
                 crate::tray::remove_tray();
             })
             .detach();
@@ -204,6 +226,42 @@ fn main() {
                                 crate::aw::apply_event(m, ev);
                                 crate::aw::sync_cursors(&m.aw_cursors);
                                 let _ = store::save(m);
+                                cx.notify();
+                            });
+                        });
+                    }
+                })
+                .detach();
+
+                // 状态报告（默认每 5 天一次）：后台调度线程只判断「到没到点」，
+                // 到点发事件；主线程用最新数据生成报告、弹 Windows 通知、
+                // 再把同一份报告推给手机；投递回执回到主线程落盘。
+                let report_entity = model_entity.clone();
+                cx.spawn(async move |app: &mut AsyncApp| {
+                    let (tx, rx) = async_channel::unbounded::<crate::report_push::ReportEvent>();
+                    crate::report_push::set_sender(tx);
+                    crate::report_push::start_scheduler();
+                    while let Ok(ev) = rx.recv().await {
+                        let _ = app.update(|app| {
+                            report_entity.update(app, |m, cx| {
+                                let changed = match ev {
+                                    crate::report_push::ReportEvent::Due => {
+                                        crate::report_push::handle_due(m)
+                                    }
+                                    crate::report_push::ReportEvent::Retry => {
+                                        crate::report_push::handle_retry(m)
+                                    }
+                                    crate::report_push::ReportEvent::Delivered {
+                                        target,
+                                        ok,
+                                        error,
+                                    } => crate::report_push::handle_delivered(
+                                        m, target, ok, error,
+                                    ),
+                                };
+                                if changed {
+                                    let _ = store::save(m);
+                                }
                                 cx.notify();
                             });
                         });

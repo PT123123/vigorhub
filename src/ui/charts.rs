@@ -61,6 +61,349 @@ pub fn empty_hint(text: &str) -> Div {
     c::empty_state(text, "同步设备数据后这里会自动填充")
 }
 
+/// 24 小时睡眠钟面：午夜在正上方，顺时针一圈 24 小时；
+/// 阴影扇形从入睡画到醒来，跨天时自动绕经午夜。
+/// `screen` 是 ActivityWatch 屏幕活动推算的起止时刻，用内圈细弧叠加，便于和手环对比。
+pub fn sleep_clock(
+    bed_minutes: i64,
+    wake_minutes: i64,
+    screen: Option<(i64, i64)>,
+    size: f32,
+) -> impl IntoElement {
+    let bed = bed_minutes.rem_euclid(1440) as f32;
+    let wake = wake_minutes.rem_euclid(1440) as f32;
+    // 跨天（如 23:10 → 07:00）时把醒来时刻顺延一圈，扇形才会绕过午夜。
+    let span = if wake > bed {
+        wake - bed
+    } else if wake < bed {
+        wake + 1440.0 - bed
+    } else {
+        0.0
+    };
+    let screen = screen.map(|(b, w)| (b.rem_euclid(1440) as f32, w.rem_euclid(1440) as f32));
+    let size = size.max(72.0);
+
+    canvas(
+        move |_bounds, _window, _cx| (),
+        move |bounds, _, window, _cx| {
+            let ox = f32::from(bounds.origin.x);
+            let oy = f32::from(bounds.origin.y);
+            let cx = ox + size / 2.0;
+            let cy = oy + size / 2.0;
+            let r = size / 2.0 - 6.0;
+            // 0 点在正上方；屏幕坐标 y 向下，角度增大即顺时针。
+            let polar = |minutes: f32, radius: f32| {
+                let a = minutes / 1440.0 * std::f32::consts::TAU
+                    - std::f32::consts::FRAC_PI_2;
+                gpui::point(px(cx + radius * a.cos()), px(cy + radius * a.sin()))
+            };
+
+            // 底盘
+            let mut base = PathBuilder::fill();
+            base.move_to(polar(0.0, r));
+            for i in 1..=72 {
+                base.line_to(polar(i as f32 * 20.0, r));
+            }
+            base.close();
+            if let Ok(path) = base.build() {
+                window.paint_path(path, c::tint(theme::TRACK, 0.55));
+            }
+
+            // 24 个小时刻度，0 / 6 / 12 / 18 点加长
+            for h in 0..24 {
+                let major = h % 6 == 0;
+                let inner = if major { r - 9.0 } else { r - 5.0 };
+                let mut tick = PathBuilder::stroke(px(if major { 1.6 } else { 1.0 }));
+                tick.move_to(polar(h as f32 * 60.0, r - 1.0));
+                tick.line_to(polar(h as f32 * 60.0, inner));
+                if let Ok(path) = tick.build() {
+                    window.paint_path(
+                        path,
+                        c::tint(theme::TEXT_DIM, if major { 0.9 } else { 0.45 }),
+                    );
+                }
+            }
+
+            // 睡眠区间：扇形填充 + 外弧描边
+            if span > 0.0 {
+                let steps = ((span / 1440.0) * 120.0).ceil().max(6.0) as usize;
+                let at = |i: usize| polar(bed + span * i as f32 / steps as f32, r - 1.0);
+                let mut sector = PathBuilder::fill();
+                sector.move_to(gpui::point(px(cx), px(cy)));
+                for i in 0..=steps {
+                    sector.line_to(at(i));
+                }
+                sector.close();
+                if let Ok(path) = sector.build() {
+                    window.paint_path(path, c::tint(theme::MINT, 0.30));
+                }
+
+                let mut arc = PathBuilder::stroke(px(2.0));
+                for i in 0..=steps {
+                    let pt = at(i);
+                    if i == 0 {
+                        arc.move_to(pt);
+                    } else {
+                        arc.line_to(pt);
+                    }
+                }
+                if let Ok(path) = arc.build() {
+                    window.paint_path(path, rgb(theme::MINT));
+                }
+            }
+
+            // 屏幕推算区间：内圈蓝色细弧，和手环扇形对照看。
+            if let Some((screen_bed, screen_wake)) = screen {
+                let screen_span = if screen_wake > screen_bed {
+                    screen_wake - screen_bed
+                } else if screen_wake < screen_bed {
+                    screen_wake + 1440.0 - screen_bed
+                } else {
+                    0.0
+                };
+                if screen_span > 0.0 {
+                    let steps = ((screen_span / 1440.0) * 120.0).ceil().max(6.0) as usize;
+                    let mut arc = PathBuilder::stroke(px(1.6));
+                    for i in 0..=steps {
+                        let pt = polar(
+                            screen_bed + screen_span * i as f32 / steps as f32,
+                            r - 8.0,
+                        );
+                        if i == 0 {
+                            arc.move_to(pt);
+                        } else {
+                            arc.line_to(pt);
+                        }
+                    }
+                    if let Ok(path) = arc.build() {
+                        window.paint_path(path, rgb(theme::ACCENT));
+                    }
+                }
+            }
+        },
+    )
+    .w(px(size))
+    .h(px(size))
+}
+
+/// 主页的一晚：钟面 + 日期；鼠标移上去高亮并露出具体的入睡 / 醒来时刻。
+/// `band` 是手环给的范围，`screen` 是设备活动推算的范围（`screen_label` 说明
+/// 是「手机未用」还是「电脑熄屏」）；手环缺失时直接用推算范围画主扇形。
+pub fn sleep_clock_tile(
+    label: &str,
+    band: Option<(i64, i64)>,
+    screen: Option<(i64, i64)>,
+    screen_label: &str,
+    size: f32,
+) -> Div {
+    let primary = band.or(screen).unwrap_or((0, 0));
+    let (bed, wake) = (primary.0.rem_euclid(1440), primary.1.rem_euclid(1440));
+    let span = if wake > bed {
+        wake - bed
+    } else if wake < bed {
+        wake + 1440 - bed
+    } else {
+        0
+    };
+    // 手环和屏幕都有时才叠加内圈蓝弧；只有屏幕时它就是主扇形。
+    let overlay = if band.is_some() { screen } else { None };
+    let group = format!("sleep-tile-{label}-{bed}-{wake}");
+    let mut detail = div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(1.))
+        .opacity(0.)
+        .group_hover(group.clone(), |s| s.opacity(1.))
+        .child(
+            div()
+                .text_size(px(10.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(theme::MINT))
+                .child(format!(
+                    "{:02}:{:02} → {:02}:{:02}",
+                    bed / 60,
+                    bed % 60,
+                    wake / 60,
+                    wake % 60
+                )),
+        )
+        .child(
+            div()
+                .text_size(px(10.))
+                .text_color(rgb(theme::TEXT_DIM))
+                .child(format!(
+                    "{:.1} 小时 · {}",
+                    span as f32 / 60.0,
+                    if band.is_some() { "手环" } else { screen_label }
+                )),
+        );
+    if let Some((sb, sw)) = overlay {
+        let sb = sb.rem_euclid(1440);
+        let sw = sw.rem_euclid(1440);
+        // 跨天时补一圈，悬停里显示的时长才和钟面扇形一致。
+        let screen_span = if sw >= sb { sw - sb } else { sw + 1440 - sb };
+        detail = detail.child(
+            div()
+                .text_size(px(10.))
+                .text_color(rgb(theme::ACCENT))
+                .child(format!(
+                    "{screen_label} {:02}:{:02} → {:02}:{:02} · {:.1} 小时",
+                    sb / 60,
+                    sb % 60,
+                    sw / 60,
+                    sw % 60,
+                    screen_span as f32 / 60.0
+                )),
+        );
+    }
+
+    div()
+        .group(group)
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(4.))
+        .p(px(8.))
+        .rounded(px(12.))
+        .hover(|s| s.bg(c::tint(theme::CARD_HOVER, 0.75)))
+        .child(sleep_clock(bed, wake, overlay, size))
+        .child(
+            div()
+                .text_size(px(10.))
+                .text_color(rgb(theme::TEXT_DIM))
+                .child(label.to_string()),
+        )
+        // 悬停前只占位不显示，避免布局跳动。
+        .child(detail)
+}
+
+/// 训练日历的一格：哪天、练了什么部位、是否还没到。
+pub struct CalCell {
+    pub epoch_day: i64,
+    pub color: Option<u32>,
+    pub future: bool,
+}
+
+/// 训练部位日历：每列一周（周一→周日），`color` 有值表示那天练了，
+/// 颜色就是当天的主要训练部位；格子里直接写日期，顶部标月份、左侧标星期。
+pub fn part_calendar(
+    columns: &[Vec<CalCell>],
+    month_labels: &[Option<String>],
+    legend_items: &[(String, u32)],
+) -> Div {
+    if columns.is_empty() {
+        return empty_hint("还没有训练记录");
+    }
+    const WEEKDAYS: [&str; 7] = ["一", "二", "三", "四", "五", "六", "日"];
+    const CELL: f32 = 16.;
+    const GAP: f32 = 4.;
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(6.))
+                // 左侧星期标签：与右侧 7 行格子逐行对齐。
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(GAP))
+                        .child(div().h(px(12.)))
+                        .children(WEEKDAYS.iter().map(|day| {
+                            div()
+                                .w(px(10.))
+                                .h(px(CELL))
+                                .flex()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_size(px(9.))
+                                        .text_color(rgb(theme::TEXT_DIM))
+                                        .child(*day),
+                                )
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(GAP))
+                        // 顶部月份标签：列宽与下面的格子一致。
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(px(GAP))
+                                .children(columns.iter().enumerate().map(|(i, _)| {
+                                    div().w(px(CELL)).h(px(12.)).child(
+                                        div()
+                                            .text_size(px(9.))
+                                            .whitespace_nowrap()
+                                            .text_color(rgb(theme::TEXT_DIM))
+                                            .child(
+                                                month_labels
+                                                    .get(i)
+                                                    .cloned()
+                                                    .flatten()
+                                                    .unwrap_or_default(),
+                                            ),
+                                    )
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(px(GAP))
+                                .children(columns.iter().map(|week| {
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(GAP))
+                                        .children(week.iter().map(|cell| {
+                                            let trained = cell.color.is_some();
+                                            let bg = cell
+                                                .color
+                                                .map(rgb)
+                                                .unwrap_or_else(|| rgb(theme::TRACK));
+                                            let text_color = if trained {
+                                                rgb(theme::INPUT)
+                                            } else {
+                                                c::tint(theme::TEXT_DIM, 0.55)
+                                            };
+                                            let label = if cell.future {
+                                                String::new()
+                                            } else {
+                                                let iso = crate::model::epoch_day_to_iso(cell.epoch_day);
+                                                iso[8..10].trim_start_matches('0').to_string()
+                                            };
+                                            div()
+                                                .w(px(CELL))
+                                                .h(px(CELL))
+                                                .rounded(px(4.))
+                                                .bg(bg)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(9.))
+                                                        .text_color(text_color)
+                                                        .child(label),
+                                                )
+                                        }))
+                                })),
+                        ),
+                ),
+        )
+        .child(legend(legend_items))
+}
+
 /// 横向条形图（整数值）。
 pub fn bars(items: &[(String, f32)], color: u32) -> Div {
     bars_fmt(items, color, 0, "")
