@@ -135,6 +135,8 @@ static LAST_AUTO_PULL: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
 static AUTO_SYNC: AtomicBool = AtomicBool::new(true);
 /// 设备超过这个秒数没再宣告就视为离线。
 const PEER_ONLINE_SECS: i64 = 30;
+/// 推状态报告时认为手机「还可能在线」的秒数（比在线判定宽松，见 [`phone_peers`]）。
+const PHONE_REACHABLE_SECS: i64 = 300;
 /// 同一台设备两次自动拉取的最小间隔。
 const AUTO_PULL_INTERVAL_SECS: u64 = 60;
 
@@ -328,6 +330,22 @@ fn handle_request(mut req: tiny_http::Request) {
                 404,
                 r#"{"ok":false,"error":"snapshot not provided by desktop"}"#.into(),
             ));
+        }
+        (tiny_http::Method::Get, "/api/health-motion/v1/report") => {
+            // 最近一份状态报告：手机端在错过推送时可以主动来取。
+            // 路径与协议前缀跟 /info /snapshot /push 同一套，是跨端契约。
+            match crate::report::last_report() {
+                Some(r) => {
+                    let body = serde_json::to_string(&r).unwrap_or_default();
+                    let _ = req.respond(json_response(body));
+                }
+                None => {
+                    let _ = req.respond(json_response_with_status(
+                        404,
+                        r#"{"ok":false,"error":"no report yet"}"#.into(),
+                    ));
+                }
+            }
         }
         _ => {
             let _ = req.respond(json_response(r#"{"app":"health-motion"}"#.into()));
@@ -566,6 +584,23 @@ pub fn online_peers() -> Vec<(String, u16)> {
         .filter(|p| now - p.last_seen <= PEER_ONLINE_SECS)
         .filter(|p| p.port != 0 && !p.ip.is_empty())
         .map(|p| (p.ip.clone(), p.port))
+        .collect()
+}
+
+/// 推状态报告时的目标：最近 [`PHONE_REACHABLE_SECS`] 秒内宣告过的手机。
+///
+/// 比自动拉快照的 30 秒宽松：报告是低频事件，手机可能刚被系统冻结导致组播
+/// 宣告断了，但伴随服务本身还活着，先按旧地址试一次；投不到就下轮再试。
+pub fn phone_peers() -> Vec<crate::model::Peer> {
+    let now = now_secs();
+    KNOWN_PEERS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| p.device_type == "phone")
+        .filter(|p| now - p.last_seen <= PHONE_REACHABLE_SECS)
+        .filter(|p| p.port != 0 && !p.ip.is_empty())
+        .cloned()
         .collect()
 }
 

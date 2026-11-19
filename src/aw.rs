@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::model::{AppModel, AppUsage, AwCursor};
+use crate::model::{AppModel, AppUsage, AwCursor, ScreenDay};
 
 /// 手机 AW 端口经 adb forward 落在本机的起始端口（35600、35601…）。
 const PHONE_FORWARD_BASE_PORT: u16 = 35600;
@@ -38,6 +38,15 @@ const MAX_EVENT_PAGES: usize = 40;
 /// 后台轮询间隔。
 const POLL_INTERVAL_SECS: u64 = 300;
 
+/// 手机端没有 `afkstatus` 桶，只能用 `currentwindow` 事件之间的空档推算睡眠。
+/// 每次轮询都单独回看这么多小时，才能覆盖「昨晚最后一次用手机 → 今早第一次用手机」。
+const PHONE_IDLE_LOOKBACK_HOURS: i64 = 36;
+/// 夜间空档最短 / 最长时长（3–16 小时），与电脑 AFK 的过滤口径一致。
+const PHONE_IDLE_MIN_MS: i64 = 3 * 3_600_000;
+const PHONE_IDLE_MAX_MS: i64 = 16 * 3_600_000;
+/// 两段手机活动间隔不超过 2 分钟就合并：应用切换、亮屏瞬间留下的缝不算「没用手机」。
+const PHONE_ACTIVITY_MERGE_GAP_MS: i64 = 2 * 60_000;
+
 // ---- 跨线程事件总线（与 lan/tray 同构：后台线程 → 主线程更新模型）----
 
 /// AW 拉取线程发给主线程的事件。
@@ -47,6 +56,8 @@ pub enum AwEvent {
     UsageSynced {
         rows: Vec<AppUsage>,
         cursors: Vec<AwCursor>,
+        /// 每天屏幕活动的起止时间，用来推算真实的入睡 / 醒来时刻。
+        screen_days: Vec<ScreenDay>,
         sources: Vec<String>,
     },
     Log(String, String),
@@ -108,6 +119,9 @@ struct Endpoint {
     source: String,
     /// 形如 `http://127.0.0.1:5600`。
     base: String,
+    /// 是否把窗口事件累加进使用时长。桌面端点只取屏幕起止：
+    /// 使用时长由 aw-qtui 全量推送，若这里再累加会重复计算。
+    usage: bool,
 }
 
 /// aw-server `/api/0/info` 的响应（只关心能不能连通）。
@@ -117,10 +131,20 @@ struct ServerInfo {
     hostname: Option<String>,
 }
 
-/// 枚举所有可读端点：手机 AW（adb forward 到本机回环）。桌面使用数据
-/// 由 aw-qtui 推送（`Snapshot.aw`），不再从这里拉。
+/// 枚举所有可读端点：手机 AW（adb forward 到本机回环）+ 本机桌面 AW。
+/// 桌面使用数据由 aw-qtui 全量推送，这里只从本机 aw-server 读原始事件补屏幕起止。
 fn discover_endpoints() -> Vec<Endpoint> {
-    phone_endpoints()
+    let mut out = phone_endpoints();
+    let base = "http://127.0.0.1:5600".to_string();
+    if probe_phone_aw(&base).is_ok() {
+        out.push(Endpoint {
+            // 用独立来源名，避免和 aw-qtui 推送的 "desktop" 游标/聚合键撞在一起。
+            source: "desktop-screen".into(),
+            base,
+            usage: false,
+        });
+    }
+    out
 }
 
 /// 对每台在线 adb 设备建 `tcp:3560x -> tcp:5600` 转发并探测 AW。
@@ -181,6 +205,7 @@ fn phone_endpoint_result(
     Ok(Endpoint {
         source: serial.to_string(),
         base: format!("http://127.0.0.1:{local_port}"),
+        usage: true,
     })
 }
 
@@ -338,15 +363,17 @@ fn pull_all() {
 fn pull_all_inner() {
     let mut all_rows: Vec<AppUsage> = Vec::new();
     let mut all_cursors: Vec<AwCursor> = Vec::new();
+    let mut all_screens: Vec<ScreenDay> = Vec::new();
     let mut sources: Vec<String> = Vec::new();
     for ep in discover_endpoints() {
         match pull_endpoint(&ep) {
-            Ok((rows, cursors)) => {
+            Ok((rows, cursors, screens)) => {
                 if !rows.is_empty() {
                     sources.push(ep.source.clone());
                     all_rows.extend(rows);
                 }
                 all_cursors.extend(cursors);
+                all_screens.extend(screens);
             }
             Err(e) => send_event(AwEvent::Log(
                 format!("ActivityWatch（{}）拉取失败：{e}", ep.source),
@@ -358,6 +385,7 @@ fn pull_all_inner() {
     send_event(AwEvent::UsageSynced {
         rows: all_rows,
         cursors: all_cursors,
+        screen_days: all_screens,
         sources,
     });
     if n > 0 {
@@ -366,7 +394,8 @@ fn pull_all_inner() {
 }
 
 /// 拉单个端点：buckets → 每个 currentwindow 桶按游标增量聚合。
-fn pull_endpoint(ep: &Endpoint) -> anyhow::Result<(Vec<AppUsage>, Vec<AwCursor>)> {
+/// 同时从 `afkstatus` 桶里取每天最长的一段「人不在」区间，用来推算睡眠。
+fn pull_endpoint(ep: &Endpoint) -> anyhow::Result<(Vec<AppUsage>, Vec<AwCursor>, Vec<ScreenDay>)> {
     let buckets = fetch_buckets(&ep.base)?;
     let lookback_ms = FIRST_PULL_LOOKBACK_DAYS * 86_400_000;
     let now_ms = std::time::SystemTime::now()
@@ -376,6 +405,14 @@ fn pull_endpoint(ep: &Endpoint) -> anyhow::Result<(Vec<AppUsage>, Vec<AwCursor>)
     let too_old = |ev: &RawEvent| {
         parse_iso_ms(&ev.timestamp)
             .map(|t| now_ms - t > lookback_ms)
+            .unwrap_or(false)
+    };
+    // 手机夜间空档的独立回看边界：游标增量只带最近几分钟事件，算不出整晚的空档，
+    // 所以手机端点每轮额外回看 36 小时。
+    let idle_lookback_ms = PHONE_IDLE_LOOKBACK_HOURS * 3_600_000;
+    let idle_too_old = |ev: &RawEvent| {
+        parse_iso_ms(&ev.timestamp)
+            .map(|t| now_ms - t > idle_lookback_ms)
             .unwrap_or(false)
     };
 
@@ -399,6 +436,9 @@ fn pull_endpoint(ep: &Endpoint) -> anyhow::Result<(Vec<AppUsage>, Vec<AwCursor>)
 
     let mut rows: Vec<AppUsage> = Vec::new();
     let mut cursors: Vec<AwCursor> = Vec::new();
+    let mut screens: Vec<ScreenDay> = Vec::new();
+    // 手机端当前窗口事件的时间区间：用来找「一段时间完全没碰手机」的夜间空档。
+    let mut phone_activity: Vec<Interval> = Vec::new();
     for b in buckets.iter().filter(|b| b.kind == "currentwindow") {
         let cursor = CURSOR_HINT
             .lock()
@@ -440,33 +480,142 @@ fn pull_endpoint(ep: &Endpoint) -> anyhow::Result<(Vec<AppUsage>, Vec<AwCursor>)
             if ev.id <= cursor {
                 continue;
             }
-            // 首次接入只回溯最近 30 天，历史太老的直接忽略（游标仍推进到最后）
-            if cursor == 0 && now_ms - start > lookback_ms {
-                continue;
-            }
-            let app = ev.app();
             let dur_ms = (ev.duration * 1000.0) as i64;
             let active_ms = active_duration(start, dur_ms, &mut afk);
             if active_ms <= 0 {
                 continue;
             }
+            // 首次接入只回溯最近 30 天，历史太老的直接忽略（游标仍推进到最后）
+            if cursor == 0 && now_ms - start > lookback_ms {
+                continue;
+            }
+            let app = ev.app();
             let day = crate::model::millis_to_local_epoch_day(start);
             *acc.entry((day, app)).or_insert(0) += active_ms;
         }
         for ((day, app), ms) in acc {
-            rows.push(AppUsage {
-                day,
-                source: ep.source.clone(),
-                app,
-                active_sec: ms / 1000,
-            });
+            if ep.usage {
+                rows.push(AppUsage {
+                    day,
+                    source: ep.source.clone(),
+                    app,
+                    active_sec: ms / 1000,
+                });
+            }
         }
         cursors.push(AwCursor {
             bucket: bucket_key(&ep.source, &b.id),
             last_id,
         });
+
+        // 手机 AW 没有 afkstatus 桶，单独回看 36 小时，收集窗口事件覆盖的时间段。
+        // 只对手机端点做：桌面端点的使用时长由 aw-qtui 全量推送，这里再算会重复。
+        if ep.usage {
+            if let Ok((recent, _)) = fetch_events_back_to(&ep.base, &b.id, &idle_too_old) {
+                for ev in recent {
+                    let Some(start) = parse_iso_ms(&ev.timestamp) else {
+                        continue;
+                    };
+                    let dur = (ev.duration * 1000.0) as i64;
+                    // duration=0 的窗口事件也是一次真实亮屏，用 1ms 占位保住边界。
+                    phone_activity.push((start, start + dur.max(1)));
+                }
+            }
+        }
     }
-    Ok((rows, cursors))
+
+    // 屏幕熄灭区间 → 睡眠推算：每天最长的一段 afk（3–16 小时）。
+    // 不限定具体钟点：用户的作息可能不是「晚上睡」，只按「离屏最长的一段」推断，
+    // 手环有数据时两者会并排画在钟面上对照。
+    let mut best: HashMap<i64, (i64, i64)> = HashMap::new();
+    for &(start, end) in &afk {
+        let dur = end - start;
+        if !(3 * 3_600_000..=16 * 3_600_000).contains(&dur) {
+            continue;
+        }
+        let day = crate::model::millis_to_local_epoch_day(end);
+        best.entry(day)
+            .and_modify(|slot| {
+                if dur > slot.1 - slot.0 {
+                    *slot = (start, end);
+                }
+            })
+            .or_insert((start, end));
+    }
+    for (day, (start_ms, end_ms)) in best {
+        screens.push(ScreenDay {
+            day,
+            source: ep.source.clone(),
+            start_ms,
+            end_ms,
+            kind: "afk".into(),
+        });
+    }
+
+    // 手机使用数据 → 夜间空档（睡着且没碰手机的那段）：手环停更时也能推算出起床时间。
+    if ep.usage && !phone_activity.is_empty() {
+        screens.extend(phone_idle_screens(&ep.source, phone_activity));
+    }
+
+    Ok((rows, cursors, screens))
+}
+
+/// 手机窗口事件 → 每晚最长的「没在用手机」空档。
+///
+/// 手机 ActivityWatch 只有 `currentwindow` 桶（没有桌面那种 afkstatus），
+/// 所以用两段相邻活动之间的间隔来近似「人没在动手机」：最后一次用手机 ≈ 入睡，
+/// 早上第一次用手机 ≈ 起床，这段间隔就是「睡觉没在用的时间」。
+///
+/// 只认**起点在晚上、终点在早上**的空档：手机放兜里一上午也会产生长间隔，
+/// 但那是白天没用手机，不是睡眠。每个醒来日只留最长的一段。
+fn phone_idle_screens(source: &str, mut activity: Vec<Interval>) -> Vec<ScreenDay> {
+    activity.sort_unstable();
+    // 合并重叠 / 紧邻的活动段：应用切换、亮屏瞬间留下的几十秒缝不算空闲。
+    let mut merged: Vec<Interval> = Vec::new();
+    for (start, end) in activity {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 + PHONE_ACTIVITY_MERGE_GAP_MS {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+
+    let mut best: HashMap<i64, (i64, i64)> = HashMap::new();
+    for w in merged.windows(2) {
+        let (start_ms, end_ms) = (w[0].1, w[1].0);
+        let dur = end_ms - start_ms;
+        if !(PHONE_IDLE_MIN_MS..=PHONE_IDLE_MAX_MS).contains(&dur) {
+            continue;
+        }
+        let start_min = crate::model::local_minutes_of_day(start_ms);
+        let end_min = crate::model::local_minutes_of_day(end_ms);
+        // 起点在晚上（18:00 以后或凌晨 5:00 以前），终点在早上（4:00–14:00）。
+        let starts_at_night = start_min >= 18 * 60 || start_min <= 5 * 60;
+        let ends_in_morning = (4 * 60..=14 * 60).contains(&end_min);
+        if !starts_at_night || !ends_in_morning {
+            continue;
+        }
+        let day = crate::model::millis_to_local_epoch_day(end_ms);
+        best.entry(day)
+            .and_modify(|slot| {
+                if dur > slot.1 - slot.0 {
+                    *slot = (start_ms, end_ms);
+                }
+            })
+            .or_insert((start_ms, end_ms));
+    }
+
+    best.into_iter()
+        .map(|(day, (start_ms, end_ms))| ScreenDay {
+            day,
+            source: source.to_string(),
+            start_ms,
+            end_ms,
+            kind: "phone-idle".into(),
+        })
+        .collect()
 }
 
 /// 游标提示表：pull 前由主线程 `sync_cursors` 灌入最新持久化游标
@@ -591,7 +740,12 @@ fn fetch_events_back_to(
 /// 主线程消费 [`AwEvent`] 并更新模型（与 `lan::apply_event` 同构）。
 pub fn apply_event(m: &mut AppModel, ev: AwEvent) {
     match ev {
-        AwEvent::UsageSynced { rows, cursors, sources } => {
+        AwEvent::UsageSynced {
+            rows,
+            cursors,
+            screen_days,
+            sources,
+        } => {
             if !sources.is_empty() {
                 m.log(
                     "ok",
@@ -603,6 +757,7 @@ pub fn apply_event(m: &mut AppModel, ev: AwEvent) {
                 );
             }
             m.merge_usage(rows, cursors);
+            m.merge_screen_days(screen_days);
         }
         AwEvent::Log(msg, level) => m.log(&level, msg),
     }
@@ -930,6 +1085,73 @@ mod tests {
         );
     }
 
+    // ---- 手机事件 → 夜间空档（手机没有 afkstatus 桶） ----
+
+    /// 本地时刻 → UTC 毫秒（模型固定按东八区聚合）。
+    fn local_ms(day: i64, hour: i64, minute: i64) -> i64 {
+        (day * 86_400 + hour * 3_600 + minute * 60 - crate::model::LOCAL_UTC_OFFSET_SECS) * 1000
+    }
+
+    #[test]
+    fn phone_idle_takes_last_use_to_first_morning_use() {
+        let day = crate::model::ymd_to_epoch_day(2026, 11, 9);
+        let activity = vec![
+            // 昨晚 22:50–23:00 最后一次用手机
+            (local_ms(day, 22, 50), local_ms(day, 23, 0)),
+            // 今早 07:00–07:05 第一次用手机
+            (local_ms(day + 1, 7, 0), local_ms(day + 1, 7, 5)),
+        ];
+        let screens = phone_idle_screens("SERIAL9", activity);
+        assert_eq!(screens.len(), 1);
+        let s = &screens[0];
+        assert_eq!(s.kind, "phone-idle");
+        assert_eq!(s.source, "SERIAL9");
+        assert_eq!(s.day, day + 1, "区间归到醒来的那天");
+        assert_eq!(s.start_ms, local_ms(day, 23, 0));
+        assert_eq!(s.end_ms, local_ms(day + 1, 7, 0));
+        assert_eq!(s.sleep_source_label(), "手机未用");
+    }
+
+    #[test]
+    fn phone_idle_ignores_daytime_no_phone_gaps() {
+        // 上午在电脑前没摸手机：07:05 → 12:00 有近 5 小时空档，但终点/起点都不在夜里。
+        let day = crate::model::ymd_to_epoch_day(2026, 11, 9);
+        let activity = vec![
+            (local_ms(day, 7, 0), local_ms(day, 7, 5)),
+            (local_ms(day, 12, 0), local_ms(day, 12, 5)),
+        ];
+        assert!(phone_idle_screens("SERIAL9", activity).is_empty());
+    }
+
+    #[test]
+    fn phone_idle_merges_brief_app_switch_gaps_and_picks_the_morning_gap() {
+        let day = crate::model::ymd_to_epoch_day(2026, 11, 9);
+        let activity = vec![
+            // 睡前用手机：中间隔 1 分钟，应合并成一段。
+            (local_ms(day, 22, 0), local_ms(day, 22, 1)),
+            (local_ms(day, 22, 2), local_ms(day, 22, 3)),
+            // 凌晨 03:00 看了 1 分钟手机：前半段 22:03–03:00 终点太早被排除，
+            // 应选中 03:01–07:00 这段（终点在早上）。
+            (local_ms(day + 1, 3, 0), local_ms(day + 1, 3, 1)),
+            (local_ms(day + 1, 7, 0), local_ms(day + 1, 7, 1)),
+        ];
+        let screens = phone_idle_screens("SERIAL9", activity);
+        assert_eq!(screens.len(), 1);
+        assert_eq!(screens[0].start_ms, local_ms(day + 1, 3, 1));
+        assert_eq!(screens[0].end_ms, local_ms(day + 1, 7, 0));
+    }
+
+    #[test]
+    fn phone_idle_ignores_too_short_night_gaps() {
+        // 23:00 → 01:00 只有 2 小时，不够「睡着」的门槛。
+        let day = crate::model::ymd_to_epoch_day(2026, 11, 9);
+        let activity = vec![
+            (local_ms(day, 22, 50), local_ms(day, 23, 0)),
+            (local_ms(day + 1, 1, 0), local_ms(day + 1, 1, 5)),
+        ];
+        assert!(phone_idle_screens("SERIAL9", activity).is_empty());
+    }
+
     /// 真机取证门（默认 ignore，只手动跑）：
     /// `AW_PROBE_BASE=http://127.0.0.1:35600 cargo test --offline real_device -- --ignored --nocapture`
     ///
@@ -988,8 +1210,8 @@ mod tests {
         assert!(checked > 0, "手机得有 currentwindow 桶");
 
         // 真聚合路径也跑一遍，只打印不落盘。
-        let ep = Endpoint { source: "probe".into(), base: base.clone() };
-        let (rows, cursors) = pull_endpoint(&ep).expect("pull_endpoint");
+        let ep = Endpoint { source: "probe".into(), base: base.clone(), usage: true };
+        let (rows, cursors, _screens) = pull_endpoint(&ep).expect("pull_endpoint");
         let days: std::collections::HashSet<i64> = rows.iter().map(|r| r.day).collect();
         let secs: i64 = rows.iter().map(|r| r.active_sec).sum();
         eprintln!(

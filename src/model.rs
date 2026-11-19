@@ -202,6 +202,40 @@ impl AppUsage {
     }
 }
 
+/// 某天「没在用设备」的最长区间，用来推算睡眠。
+///
+/// 两种口径：
+/// - `kind = "afk"`：ActivityWatch `afkstatus` 里的电脑熄屏段；
+/// - `kind = "phone-idle"`：手机 `currentwindow` 事件之间的夜间空档
+///   （手机 AW 没有 afk 桶，用「最后一次用手机 → 早上第一次用手机」来算）。
+///
+/// 手环睡眠不一定准，这里用这段区间交叉验证。`day` 是醒来那天（区间结束日），
+/// 与手环 `SleepNight.epoch_day` 同口径。
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ScreenDay {
+    pub day: i64,
+    pub source: String,
+    /// 屏幕熄灭区间开始（UTC 毫秒）。
+    pub start_ms: i64,
+    /// 屏幕熄灭区间结束，近似醒来时间。
+    pub end_ms: i64,
+    /// 推算口径：`"afk"` = 电脑熄屏 / 人离开，`"phone-idle"` = 手机应用使用之间的
+    /// 夜间空档。老 `state.json` 没有这个键，空串按 `"afk"` 处理。
+    pub kind: String,
+}
+
+impl ScreenDay {
+    /// 钟面悬停文案里的来源标签，明确这段区间是靠什么推出来的。
+    pub fn sleep_source_label(&self) -> &'static str {
+        match self.kind.as_str() {
+            "phone-idle" => "手机未用",
+            "afk" | "" => "电脑熄屏",
+            _ => "屏幕推算",
+        }
+    }
+}
+
 /// ActivityWatch 桶的拉取游标：每个桶只聚合 `id` 大于游标的新事件，
 /// 保证重复拉取幂等（不重复累计时长）。
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -287,6 +321,36 @@ pub struct AppModel {
     pub usage: Vec<AppUsage>,
     #[serde(default)]
     pub aw_cursors: Vec<AwCursor>,
+    /// 每天屏幕活动的起止时间（AW 原始事件里推出），用来推算真实的入睡 / 醒来时刻。
+    /// 手环数据可能不准，这里只保留每天最早一次和最后一次「人在用」的时间。
+    #[serde(default)]
+    pub screen_days: Vec<ScreenDay>,
+    // ---- 状态报告（每 N 天推一次的「最近状态」汇总）----
+    /// 是否启用自动推送。默认开。
+    #[serde(default = "default_true")]
+    pub report_enabled: bool,
+    /// 推送间隔（天）。默认 5 —— 用户要的「五天一次」。
+    #[serde(default = "default_report_interval")]
+    pub report_interval_days: i64,
+    /// 上次推送的 epochDay（调度器据此判断是否到期）。
+    #[serde(default)]
+    pub report_last_push_day: Option<i64>,
+    /// 上次推送时刻（展示用，`MM-DD HH:MM:SS`）。
+    #[serde(default)]
+    pub report_last_push_at: Option<String>,
+    /// 上次投递结果（界面显示，如「手机 1/1 已送达」）。
+    #[serde(default)]
+    pub report_last_delivery: Option<String>,
+    /// 最近一份报告。它同时是「已生成但还没送到手机、等着重投」的那一份。
+    #[serde(default)]
+    pub report_last: Option<crate::report::StatusReport>,
+    /// 最近这份报告**还没**送到手机（要留着重投）。与 `report_last` 配套：
+    /// 只有这个标志为 true 才会重投，否则重启一次就重推一次，骚扰手机。
+    #[serde(default)]
+    pub report_pending_delivery: bool,
+    /// 历史报告，新的在前，最多留 20 份。
+    #[serde(default)]
+    pub report_history: Vec<crate::report::StatusReport>,
 }
 
 impl AppModel {
@@ -315,6 +379,15 @@ impl AppModel {
             device_mac: None,
             usage: Vec::new(),
             aw_cursors: Vec::new(),
+            screen_days: Vec::new(),
+            report_enabled: true,
+            report_interval_days: crate::report::DEFAULT_WINDOW_DAYS,
+            report_last_push_day: None,
+            report_last_push_at: None,
+            report_last_delivery: None,
+            report_last: None,
+            report_pending_delivery: false,
+            report_history: Vec::new(),
         }
     }
 
@@ -366,10 +439,60 @@ impl AppModel {
         self.prune_usage();
     }
 
+    /// 合并屏幕熄灭区间：同 (day, source, 口径) 只留最长的一段，重复拉取幂等。
+    /// 口径要进 key：手机将来若同时有 AFK 和事件空档两种推算，不能让它们互相覆盖。
+    pub fn merge_screen_days(&mut self, rows: Vec<ScreenDay>) {
+        for r in rows {
+            let dur = r.end_ms - r.start_ms;
+            if let Some(e) = self.screen_days.iter_mut().find(|e| {
+                e.day == r.day && e.source == r.source && kind_class(&e.kind) == kind_class(&r.kind)
+            }) {
+                if dur > e.end_ms - e.start_ms {
+                    *e = r;
+                }
+            } else {
+                self.screen_days.push(r);
+            }
+        }
+        self.prune_usage();
+    }
+
+    /// 某天优先级最高的睡眠推算区间。
+    ///
+    /// 手机夜间空档优先于电脑熄屏：手机就在枕边，早上第一次亮屏基本就是起床，
+    /// 而电脑熄屏在「白天离开工位」时也会出现长段，容易把白天误当睡眠。
+    /// 没有手机推算结果时，退回所有来源里最长的一段。
+    pub fn screen_sleep_entry_on_day(&self, day: i64) -> Option<&ScreenDay> {
+        let mut best_phone: Option<&ScreenDay> = None;
+        let mut best_any: Option<&ScreenDay> = None;
+        for d in self
+            .screen_days
+            .iter()
+            .filter(|d| d.day == day && d.end_ms > d.start_ms)
+        {
+            let dur = d.end_ms - d.start_ms;
+            if best_any
+                .map(|b| dur > b.end_ms - b.start_ms)
+                .unwrap_or(true)
+            {
+                best_any = Some(d);
+            }
+            if kind_class(&d.kind) == "phone-idle"
+                && best_phone
+                    .map(|b| dur > b.end_ms - b.start_ms)
+                    .unwrap_or(true)
+            {
+                best_phone = Some(d);
+            }
+        }
+        best_phone.or(best_any)
+    }
+
     /// 只保留最近 180 天的使用聚合，避免 state.json 无限膨胀。
     fn prune_usage(&mut self) {
         let cutoff = today_epoch_day() - 180;
         self.usage.retain(|u| u.day >= cutoff);
+        self.screen_days.retain(|s| s.day >= cutoff);
     }
 
     /// 某天的总有效使用秒数（全部来源）。
@@ -471,6 +594,16 @@ impl AppModel {
     }
 }
 
+/// 老 `state.json` 的 `ScreenDay` 没有 `kind`，空串按 `"afk"` 处理，
+/// 避免升级后新旧两条同键记录并存、互不覆盖。
+fn kind_class(kind: &str) -> &str {
+    if kind.is_empty() {
+        "afk"
+    } else {
+        kind
+    }
+}
+
 /// 按某个稳定键去重合并：existing 优先（保留旧值），新增的不覆盖已有的同键项。
 fn merge_by_id<T, F>(target: &mut Vec<T>, incoming: Vec<T>, key: F)
 where
@@ -566,6 +699,11 @@ fn default_true() -> bool {
     true
 }
 
+/// 报告推送间隔的默认值（天）。
+fn default_report_interval() -> i64 {
+    crate::report::DEFAULT_WINDOW_DAYS
+}
+
 /// epochDay（Java `LocalDate.toEpochDay`，1970-01-01 = 0）→ `MM-DD`。
 /// 从 UI 层提升到这里：睡眠起止日期、图表日期轴、明细列表都要用。
 pub fn epoch_day_to_date(epoch_day: i64) -> String {
@@ -599,6 +737,12 @@ pub const LOCAL_UTC_OFFSET_SECS: i64 = 8 * 3600;
 /// UTC 毫秒时间戳 → 本地时区的 epochDay（跨 0 点的日子归到对应那天）。
 pub fn millis_to_local_epoch_day(ms: i64) -> i64 {
     (ms / 1000 + LOCAL_UTC_OFFSET_SECS).div_euclid(86_400)
+}
+
+/// UTC 毫秒时间戳 → 本地时区「当天第几分钟」（0..1439）。
+/// 屏幕活动推算睡眠时刻时用：早上第一次亮屏就是醒来时间。
+pub fn local_minutes_of_day(ms: i64) -> i64 {
+    (ms / 1000 + LOCAL_UTC_OFFSET_SECS).rem_euclid(86_400) / 60
 }
 
 /// 年月日 → epochDay（`epoch_day_to_ymd` 的逆运算），用于解析 AW 的 ISO 时间戳。
@@ -999,6 +1143,66 @@ mod tests {
         m.merge_usage(vec![usage(old, "desktop", "x", 10), usage(recent, "desktop", "x", 20)], vec![]);
         assert_eq!(m.usage.len(), 1);
         assert_eq!(m.usage[0].day, recent);
+    }
+
+    #[test]
+    fn merge_screen_days_keeps_longest_interval() {
+        let mut m = AppModel::new();
+        let day = today_epoch_day() - 1;
+        m.merge_screen_days(vec![ScreenDay {
+            day,
+            source: "adb".into(),
+            start_ms: 1_000,
+            end_ms: 2_000,
+            kind: "afk".into(),
+        }]);
+        // 重复拉同一段：只留更长的那段，幂等。
+        m.merge_screen_days(vec![ScreenDay {
+            day,
+            source: "adb".into(),
+            start_ms: 500,
+            end_ms: 9_000,
+            kind: "afk".into(),
+        }]);
+        assert_eq!(m.screen_days.len(), 1);
+        let got = m.screen_sleep_entry_on_day(day).unwrap();
+        assert_eq!((got.start_ms, got.end_ms), (500, 9_000));
+    }
+
+    #[test]
+    fn screen_sleep_prefers_phone_idle_over_longer_desktop_afk() {
+        let day = today_epoch_day() - 1;
+        let mut m = AppModel::new();
+        m.merge_screen_days(vec![
+            ScreenDay {
+                day,
+                source: "desktop-screen".into(),
+                start_ms: 0,
+                end_ms: 10 * 3_600_000,
+                kind: "afk".into(),
+            },
+            // 手机空档只有 8 小时，比电脑熄屏短，但它才是真实作息。
+            ScreenDay {
+                day,
+                source: "phone-serial".into(),
+                start_ms: 5_000,
+                end_ms: 5_000 + 8 * 3_600_000,
+                kind: "phone-idle".into(),
+            },
+        ]);
+        let got = m.screen_sleep_entry_on_day(day).unwrap();
+        assert_eq!((got.start_ms, got.end_ms), (5_000, 5_000 + 8 * 3_600_000));
+        assert_eq!(
+            m.screen_sleep_entry_on_day(day).unwrap().sleep_source_label(),
+            "手机未用"
+        );
+    }
+
+    #[test]
+    fn local_minutes_of_day_handles_cross_midnight() {
+        // 本地 07:30 → 450 分钟；UTC 前一天 23:30 对应本地次日 07:30。
+        assert_eq!(local_minutes_of_day(0), 8 * 60);
+        assert_eq!(local_minutes_of_day(23 * 3_600_000 + 30 * 60_000), 7 * 60 + 30);
     }
 }
 
