@@ -84,7 +84,7 @@ pub fn remove_tray() {
 }
 
 /// 托盘图标与 exe 图标用同一套图案：深色圆角方块 + 明亮心电波形。
-/// 像素由 `tools/make_icon.py` 预先生成为 32x32 原始 RGBA，构建期直接编进二进制，
+/// 像素由 `src/bin/make_icon.rs` 预先生成为 32x32 原始 RGBA，构建期直接编进二进制，
 /// 运行时不依赖外部文件，也不用在 Rust 里把图形再画一遍。
 fn make_icon() -> anyhow::Result<Icon> {
     const SIZE: u32 = 32;
