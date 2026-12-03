@@ -18,11 +18,33 @@
 //! 新名字的进程启动时必须还能把它请走，否则又变成两个实例抢端口。
 //! 只依赖 Windows 标准消息，所以**旧版本（没有本模块）同样能响应**：WM_CLOSE 对
 //! 任何 GPUI 窗口都有效。非 Windows 平台退化为空实现。
+//!
+//! 主程序是 GUI 子系统（没有控制台），所以退不干净时**不能靠打印告警**——
+//! 告警随返回值交给调用方，由它写进界面日志。
+
+/// 旧实例退役的结果。
+pub struct RetireOutcome {
+    /// 已经优雅退出的旧实例 pid。
+    pub retired: Vec<u32>,
+    /// 没退干净的旧实例告警（写进界面日志）。
+    pub warnings: Vec<String>,
+}
+
+impl RetireOutcome {
+    /// 什么都没有发生（非 Windows 平台，或没有旧实例在跑）。
+    pub fn empty() -> Self {
+        RetireOutcome {
+            retired: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+}
 
 #[cfg(windows)]
 mod imp {
     use std::path::Path;
 
+    use super::RetireOutcome;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject,
@@ -44,9 +66,9 @@ mod imp {
         hits: Vec<(HWND, u32)>,
     }
 
-    pub fn retire_legacy_instances() -> Vec<u32> {
+    pub fn retire_legacy_instances() -> RetireOutcome {
         let Ok(current) = std::env::current_exe() else {
-            return Vec::new();
+            return RetireOutcome::empty();
         };
         let mut scan = Scan {
             self_pid: unsafe { GetCurrentProcessId() },
@@ -59,7 +81,7 @@ mod imp {
             EnumWindows(Some(collect), &mut scan as *mut Scan as isize);
         }
         if scan.hits.is_empty() {
-            return Vec::new();
+            return RetireOutcome::empty();
         }
 
         let mut pids: Vec<u32> = Vec::new();
@@ -73,6 +95,7 @@ mod imp {
         }
 
         let mut retired = Vec::new();
+        let mut warnings = Vec::new();
         for pid in pids {
             let handle: HANDLE = unsafe {
                 OpenProcess(
@@ -93,13 +116,13 @@ mod imp {
             if result == WAIT_OBJECT_0 {
                 retired.push(pid);
             } else {
-                eprintln!(
-                    "[instance] 旧版本 pid {pid} 未能在 {WAIT_MS}ms 内优雅退出（wait={result}）；\
+                warnings.push(format!(
+                    "旧版本 pid {pid} 未能在 {WAIT_MS}ms 内优雅退出（wait={result}）；\
                      不强制结束，请从托盘手动退出。"
-                );
+                ));
             }
         }
-        retired
+        RetireOutcome { retired, warnings }
     }
 
     /// EnumWindows 回调：只挑出「自家 exe 名、不同路径」的顶层窗口。
@@ -206,9 +229,11 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
+    use super::RetireOutcome;
+
     /// 非 Windows 平台没有版本化目录部署，无需握手。
-    pub fn retire_legacy_instances() -> Vec<u32> {
-        Vec::new()
+    pub fn retire_legacy_instances() -> RetireOutcome {
+        RetireOutcome::empty()
     }
 }
 

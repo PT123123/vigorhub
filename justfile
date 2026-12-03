@@ -9,6 +9,11 @@
 
 set shell := ["sh", "-c"]
 
+# 挑一个真能用的 Python。Windows 上 "python" 常常被 Microsoft Store 的
+# 「应用执行别名」占位：直接跑只会打印 "Python was not found" 然后退出，
+# just deploy 会卡在这一步。先试 python，不行再试 py -3 启动器。
+PYTHON := `python -c "import sys" 2>/dev/null && echo python || (py -3 -c "import sys" 2>/dev/null && echo "py -3" || echo python)`
+
 # 列出全部可用命令
 default:
     @just --list
@@ -16,7 +21,7 @@ default:
 # 产物：assets/app.ico（内嵌进 exe）、assets/tray.rgba（托盘）、assets/icon-256.png（预览）。
 # 重新生成应用图标（改了 tools/make_icon.py 后跑；发布链路会自动调用）。
 icon:
-    python tools/make_icon.py
+    {{PYTHON}} tools/make_icon.py
 
 # 构建（debug）。ico 已随仓库提交，日常开发不必每次重新生成。
 build:
@@ -41,7 +46,7 @@ release: icon
 
 # 推进 Cargo.toml 的 patch 版本号（deploy 会在构建前调用）。
 bump-version:
-    python tools/deploy_workshop.py --bump-only
+    {{PYTHON}} tools/deploy_workshop.py --bump-only
 
 # bump 必须在 cargo build 之前 —— 否则目录名是 0.1.1、里面的 exe 还带着 0.1.0 的号
 # （版本号是编译期常量，winresource 会写进 PE 版本资源）。
@@ -49,7 +54,7 @@ bump-version:
 # 发布构建并部署到 C:\workshop\vigorhub-<版本>\vigorhub.exe（每次 PATCH +1）。
 deploy: icon bump-version
     cargo build --release
-    python tools/deploy_workshop.py --no-bump
+    {{PYTHON}} tools/deploy_workshop.py --no-bump
 
 # 兼容旧命令名：老习惯 / 旧文档里写的是 deploy-workshop，等价于 just deploy。
 deploy-workshop: deploy
@@ -58,4 +63,4 @@ deploy-workshop: deploy
 # 启动最近一次部署到 workshop 的构建（不重新构建）。
 # 直接从版本化目录启动，避免误跑 target/release 里的开发产物。
 run-workshop:
-    @python tools/deploy_workshop.py --run-latest
+    @{{PYTHON}} tools/deploy_workshop.py --run-latest

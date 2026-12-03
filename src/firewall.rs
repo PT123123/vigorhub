@@ -42,7 +42,7 @@ pub fn rules_ready() -> bool {
 }
 
 fn rule_exists(name: &str) -> bool {
-    Command::new("netsh")
+    crate::proc::no_window(Command::new("netsh"))
         .args([
             "advfirewall",
             "firewall",
@@ -64,7 +64,7 @@ pub fn request_elevated() -> anyhow::Result<()> {
     let ps = format!(
         "Start-Process -FilePath '{exe}' -ArgumentList '{HELPER_FLAG}' -Verb RunAs -WindowStyle Hidden"
     );
-    Command::new("powershell")
+    crate::proc::no_window(Command::new("powershell"))
         .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -80,7 +80,7 @@ pub fn run_helper() -> i32 {
     }
     let mut ok = true;
     for (name, proto, ports) in [(TCP_RULE, "TCP", TCP_PORTS), (UDP_RULE, "UDP", UDP_PORT)] {
-        let status = Command::new("netsh")
+        let status = crate::proc::no_window(Command::new("netsh"))
             .args([
                 "advfirewall",
                 "firewall",

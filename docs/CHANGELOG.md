@@ -3,6 +3,32 @@
 只记影响行为或结论的改动。真机验证的一手数字在 [VERIFICATION.md](VERIFICATION.md)，
 未修的问题在 [KNOWN-ISSUES.md](KNOWN-ISSUES.md)。
 
+## 2026-12-04
+
+### 修复：启动主界面不再弹出 cmd 黑框
+
+- 根因：exe 没有声明 `#![windows_subsystem = "windows"]`，Rust 默认按**控制台子系统**链接。
+  Windows 于是给每次启动（双击、开机自启的 `Run` 条目、托盘重启）都分配一个控制台，
+  桌面上就多出一个黑框 cmd 窗口。
+- `src/main.rs` 加上该属性：主程序不再持有控制台。
+- 主程序没有控制台之后，从它启动的**控制台程序**（`netsh` / `powershell` / `adb`）会反过来
+  **自己**开一个窗口——`adb` 每轮同步要跑好几次，闪得最凶。新增 `src/proc.rs`，
+  统一给子进程加 `CREATE_NO_WINDOW`：只关窗口，管道与重定向照旧，行为不变。
+- 顺带修「告警只往控制台打印、程序没有控制台就等于丢了」的问题：托盘创建失败、
+  局域网服务启动失败、旧实例没退干净、桌面通知失败，现在都写进界面「同步日志」。
+- 部署自检新增一条：exe 的 PE 子系统必须是 Windows GUI（值 2），不是就直接报错，
+  防止以后又构建出「一启动就弹黑框」的产物。
+- 顺带修两处会卡住发布链路的问题：
+  - `justfile` 里的 `python` 调用改为自动挑选可用解释器（Windows 上 `python` 常被
+    Microsoft Store 的「应用执行别名」占位，直接跑只会打印 "Python was not found"，
+    `just deploy` 就卡在这一步）。
+  - `report_push` 的测试之间共用进程级全局，并行跑会互相踩（一个测试的投递会把另一个
+    测试正在断言的 `suppress_until` 清零，随机失败还会把全局锁搞成 poisoned）。
+    现在用测试专用锁把这几个测试串起来。
+- 验证：`cargo test` 115 passed / 0 failed / 2 ignored；部署到
+  `C:\workshop\vigorhub-0.1.21\vigorhub.exe`，PE 子系统自检 = Windows GUI ✔，
+  实机启动无控制台窗口（进程无 conhost 子进程），自启条目已重指到 0.1.21。
+
 ## 2026-11-19
 
 ### 新增：手机使用数据参与睡眠推算（起床 / 睡觉没在用手机）
