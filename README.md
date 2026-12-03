@@ -27,7 +27,7 @@
 - 🌙 **深空玻璃界面**：墨蓝近黑底 + 薄荷青 / 电光蓝双主色，大圆角浮层卡片、细描边、分段控件与真开关；配色与视觉尺度集中在 `src/ui/theme.rs`，可复用视觉组件集中在 `src/ui/components.rs`，Windows 原生标题栏也强制沉浸暗色
 - 🎨 自带应用图标：exe / 任务栏 / 托盘 / 侧边栏共用同一套「心电波形」图案
 - 🛠️ 提供 `just` 任务（`build` / `run` / `clean` / `test` / `icon` / `release` / `bump-version` / `deploy` / `run-workshop`），部署到版本化目录 `C:\workshop\vigorhub-<版本>`
-- 🧪 内置 115 个单元测试覆盖数据解析、去重合并、来源标注、端口顺延、自动同步、图表聚合、ActivityWatch 接入与事件分页翻页逻辑
+- 🧪 内置 121 个单元测试覆盖数据解析、去重合并、来源标注、端口顺延、自动同步、图表聚合、ActivityWatch 接入、事件分页翻页逻辑与图标绘制编码
 
 ---
 
@@ -521,9 +521,9 @@ GPUI 在 Windows 上按系统外观绘制原生标题栏，因此额外用 `src/
 | 系统托盘 | `assets/tray.rgba`（32×32 原始 RGBA） | `include_bytes!` 编进二进制 | 运行时通知区 |
 | 界面侧边栏 | `assets/icons/*.svg` | `src/ui/assets.rs` 内嵌为 GPUI `AssetSource` | 窗口里的 logo、7 个导航项与同步按钮图标 |
 
-- `assets/app.ico` 由 `tools/make_icon.py` 用**纯 Python 标准库**绘制（不需要 Pillow）：深色圆角方块 + 青绿→蓝渐变心电波形，导出 16 / 24 / 32 / 48 / 64 / 128 / 256 七个尺寸（小尺寸 DIB、256 PNG）。
-- 改图案后跑 `just icon`（或 `python tools/make_icon.py`）重新生成；`just release` / `just deploy` 会在构建前自动刷新，避免「改了绘制脚本、exe 里却还是旧图标」。
-- exe 图标是**构建期静态资源**，运行期 API 改不了它。核验是否真内嵌：`python tools/verify_icon.py`（纯解析 PE 资源目录，列出 `RT_GROUP_ICON` / `RT_ICON` 条目与尺寸）。
+- `assets/app.ico` 由 `src/bin/make_icon.rs` 用 **Rust** 绘制（`cargo run --bin make_icon`）：深色圆角方块 + 青绿→蓝渐变心电波形，导出 16 / 24 / 32 / 48 / 64 / 128 / 256 七个尺寸（小尺寸 DIB、256 PNG）。PNG 用 `flate2` 的 zlib 流编码，不需要 Pillow，也不需要任何外部工具。
+- 改图案后跑 `just icon`（或 `cargo run --bin make_icon`）重新生成；`just release` / `just deploy` 会在构建前自动刷新，避免「改了绘制代码、exe 里却还是旧图标」。
+- exe 图标是**构建期静态资源**，运行期 API 改不了它。核验是否真内嵌：`just verify-icon`（`tools/verify_icon.ps1`，纯解析 PE 资源目录，列出 `RT_GROUP_ICON` / `RT_ICON` 条目与尺寸）。
 - 侧边栏 SVG 由 GPUI 渲染成 alpha 遮罩后用 `text_color` 上色，选中态可直接换色；SVG 里画什么颜色无所谓，只取形状。
 
 ---
@@ -580,6 +580,9 @@ src/
 │   └── shouhuan.rs    # 解析手环 DataStore CSV
 ├── store.rs           # 本地 JSON 持久化
 ├── sync.rs            # WiFi ADB 补充同步编排
+├── proc.rs            # 子进程启动规矩（Windows 下 CREATE_NO_WINDOW，不弹控制台窗口）
+├── bin/
+│   └── make_icon.rs   # 构建期工具：生成 app.ico / tray.rgba / icon-256.png（Rust 实现）
 └── ui/
     ├── app.rs         # 主界面（分组侧栏 / 顶栏状态与开关 / 八个页面 / 图表入口）
     ├── components.rs  # 设计系统：卡片 / 标题 / 胶囊 / 开关 / 分段控件 / 表格 / 空状态
@@ -590,17 +593,19 @@ src/
     └── text_input.rs  # 通用单行输入框（手填 IP 已移除，组件保留备用）
 ```
 tools/
-├── make_icon.py       # 生成 app.ico / tray.rgba / icon-256.png（纯标准库）
-├── verify_icon.py     # 解析 PE 资源目录，核验 exe 内嵌图标
-└── deploy_workshop.py # 版本自增 / 版本化部署 / PE 版本核对（只发布二进制）
+├── deploy_workshop.ps1 # 版本自增 / 版本化部署 / PE 版本与子系统核对（PowerShell，只发布二进制）
+└── verify_icon.ps1     # 解析 PE 资源目录，核验 exe 内嵌图标（PowerShell）
 build.rs                 # 构建期把 app.ico 与版本号写进 exe 资源
-justfile                 # 任务运行器：build/run/clean/test/icon/release/bump-version/deploy/run-workshop
+justfile                 # 任务运行器：build/run/clean/test/icon/release/bump-version/deploy/run-workshop/verify-icon
 
-运行 `cargo test` 当前有 88 个单元测试，覆盖数据解析、去重合并、睡眠小时/跨天时刻格式化、
+> **整条构建与发布链路不依赖 Python**：图标生成是 Rust（`src/bin/make_icon.rs`），
+> 部署与核验脚本是 PowerShell（Windows 自带）。机器上没装 Python 也能完整发布。
+
+运行 `cargo test` 当前有 121 个单元测试，覆盖数据解析、去重合并、睡眠小时/跨天时刻格式化、
 端口顺延、自动同步限频、默认自启决策、推送来源归属、组播宣告筛选（`aw` / `phone` 收、
 `desktop` 与自身指纹丢）、跨仓库指纹命名空间、真 socket 拉取 AW 快照、
 AW 事件分页翻页（闭区间 `end`、同毫秒并列按 id 去重、页数上限告警不静默）、
-图表组件与按自然日聚合逻辑。
+图表组件与按自然日聚合逻辑、图标绘制与 PNG / DIB / ICO 编码。
 另有 1 条 `#[ignore]` 真机门：设 `AW_PROBE_BASE=http://127.0.0.1:35600` 后
 `cargo test --offline real_device -- --ignored --nocapture`，只读不写。
 真机验证的一手数字与复现命令在 [docs/VERIFICATION.md](docs/VERIFICATION.md)。

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rerun-if-changed=assets/app.ico");
-    println!("cargo:rerun-if-changed=tools/make_icon.py");
+    println!("cargo:rerun-if-changed=src/bin/make_icon.rs");
     println!("cargo:rerun-if-env-changed=RC_PATH");
     // winresource 把 CARGO_PKG_VERSION 写进 VS_FIXEDFILEINFO 的 FileVersion。
     // deploy-workshop 会在构建前 bump Cargo.toml 的 patch，这里必须让 build.rs

@@ -5,6 +5,22 @@
 
 ## 2026-12-04
 
+### 改动：仓库不再依赖 Python —— 图标生成改用 Rust，脚本改用 PowerShell
+
+- 图标生成从 `tools/make_icon.py` 移到 `src/bin/make_icon.rs`（`cargo run --bin make_icon`）：
+  渲染、PNG / DIB / ICO 编码全部用 Rust 实现（PNG 走 `flate2` 的 zlib 流，纯 Rust 后端、
+  不需要 C 工具链）。**与原 Python 版逐像素完全一致**：16/24/32/48/64/128 的 DIB 条目与
+  256 的 PNG 逐字节比对相同，`tray.rgba` 也字节相同；只有 PNG 的压缩字节不同
+  （zlib 实现不同），视觉完全一样。
+- 部署脚本 `tools/deploy_workshop.py` → `tools/deploy_workshop.ps1`（PowerShell），
+  核验脚本 `tools/verify_icon.py` → `tools/verify_icon.ps1`：同样只读文件、不调系统 API，
+  输出与原脚本一致（PE 资源目录解析、FileVersion 核对、PE 子系统核对、版本自增）。
+- `justfile` 不再需要「挑一个能用的 Python 解释器」——Windows 上 `python` 常被 Microsoft
+  Store 的应用执行别名占位，之前得绕一圈才跑得起来。现在机器上**没装 Python 也能完整走完
+  发布链路**：图标 → bump → release 构建 → 部署 → 自检。
+- 顺带修掉 `.gitignore` 里已无意义的 `__pycache__` / `*.pyc` 规则。
+- 验证：`cargo test` 121 passed / 0 failed / 2 ignored（新增 6 条图标绘制与编码测试）。
+
 ### 修复：启动主界面不再弹出 cmd 黑框
 
 - 根因：exe 没有声明 `#![windows_subsystem = "windows"]`，Rust 默认按**控制台子系统**链接。

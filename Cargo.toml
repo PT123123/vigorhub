@@ -1,6 +1,6 @@
 [package]
 name = "vigorhub"
-version = "0.1.21"
+version = "0.1.22"
 edition = "2021"
 description = "VigorHub - 桌面中转站：把手机上手环应用与 gymbuddy 的数据拉取到电脑"
 default-run = "vigorhub"
@@ -8,6 +8,12 @@ default-run = "vigorhub"
 [[bin]]
 name = "vigorhub"
 path = "src/main.rs"
+
+# 构建期工具：生成应用图标（assets/app.ico、icon-256.png、tray.rgba）。
+# 原来是 tools/make_icon.py，现在整条构建链路只需要 Rust 工具链。
+[[bin]]
+name = "make_icon"
+path = "src/bin/make_icon.rs"
 
 [dependencies]
 gpui = "0.2.2"
@@ -19,6 +25,8 @@ async-channel = "2"
 tiny_http = "0.12"
 ureq = "2"
 socket2 = "0.5"
+# PNG 编码要 zlib 流；flate2 默认走纯 Rust 后端，不需要 C 工具链。
+flate2 = "1"
 
 [build-dependencies]
 winresource = { version = "0.1", default-features = false }
