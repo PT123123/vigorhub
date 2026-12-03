@@ -10,8 +10,9 @@ deploy_workshop 保持一致：
        把 patch 位 +1（如 0.1.0 -> 0.1.1）并写回，让接下来的 cargo build 带上新版本号；
     1. `--no-bump` 模式把 target\\release\\vigorhub.exe 拷进
        C:\\workshop\\vigorhub-<ver>\\vigorhub.exe；
-    2. 自检「exe 内嵌的 FileVersion == 目录名版本」+「exe 比 Cargo.toml 新」，
-       抓「压根没重新构建 / 先构建后 bump」这种假部署。
+    2. 自检「exe 内嵌的 FileVersion == 目录名版本」+「exe 比 Cargo.toml 新」+
+       「exe 是 GUI 子系统（启动不弹 cmd 窗口）」，抓「压根没重新构建 / 先构建后 bump」
+       这种假部署，以及「按控制台子系统链接」这种会让主界面多出黑框的构建。
 
 这个脚本**只负责发布二进制**，不解决运行时问题：开机自启条目的路径校正、
 LAN 端口被占用时的自适应，全部由 Rust 程序自己在启动时处理（见
@@ -188,6 +189,34 @@ def exe_file_version(exe_path):
     return None
 
 
+# PE Optional Header 里的 Subsystem 取值。
+IMAGE_SUBSYSTEM_WINDOWS_GUI = 2  # Windows GUI：不分配控制台，启动没有黑框窗口
+IMAGE_SUBSYSTEM_WINDOWS_CUI = 3  # Windows 控制台：启动会弹出一个 cmd 窗口
+
+
+def exe_subsystem(exe_path):
+    """读 PE Optional Header 的 Subsystem 字段，返回 2(GUI) / 3(CUI) 或 None。
+
+    纯读文件、不启动进程。Subsystem 在 Optional Header 里的偏移：PE32+ 是 68，
+    PE32 是 72（PE32 多一个 BaseOfData 字段，其后全部后移 4 字节）。
+
+    这条自检盯的是「启动主界面会不会弹 cmd 窗口」：Rust 默认按控制台子系统链接，
+    双击 / 开机自启 / 托盘重启都会多出一个黑框。只有 GUI 子系统（2）才对。
+    """
+    try:
+        with open(exe_path, "rb") as fh:
+            data = fh.read()
+        e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
+        if data[e_lfanew:e_lfanew + 4] != b"PE\0\0":
+            return None
+        coff = e_lfanew + 4
+        magic = struct.unpack_from("<H", data, coff + 20)[0]
+        off = coff + 20 + (68 if magic == 0x20B else 72)
+        return struct.unpack_from("<H", data, off)[0]
+    except Exception:
+        return None
+
+
 def running_instances():
     """正在运行的 vigorhub.exe / 更名前 health-motion.exe 的 pid 列表（只读探测）。
 
@@ -319,6 +348,19 @@ def main() -> None:
         sys.exit(1)
     else:
         print(f"[check] exe 内嵌 FileVersion = {embedded}，与目录名一致 ✔")
+
+    # 自检 3：exe 必须是 GUI 子系统。主程序是桌面应用，若按控制台子系统链接，
+    # 双击 / 开机自启 / 托盘重启都会在桌面上弹出一个黑框 cmd 窗口。
+    subsystem = exe_subsystem(dest_exe)
+    if subsystem is None:
+        print("[warn] 读不出 exe 的 PE 子系统信息，跳过子系统核对。")
+    elif subsystem == IMAGE_SUBSYSTEM_WINDOWS_GUI:
+        print("[check] exe 子系统 = Windows GUI（启动不弹控制台窗口）✔")
+    else:
+        print(f"[error] exe 子系统是 {subsystem}（{IMAGE_SUBSYSTEM_WINDOWS_CUI} = 控制台，"
+              f"{IMAGE_SUBSYSTEM_WINDOWS_GUI} = GUI），启动主界面会弹出 cmd 窗口。")
+        print("       请检查 src/main.rs 顶部的 #![cfg_attr(windows, windows_subsystem = \"windows\")]。")
+        sys.exit(1)
 
     # 开机自启路径校正由程序启动时自己完成（src/autostart.rs::refresh_if_stale），
     # 这个脚本不碰注册表。

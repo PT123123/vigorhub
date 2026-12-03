@@ -81,7 +81,7 @@ impl Adb {
         if serial.is_empty() {
             return Err(anyhow!("手机 IP 为空"));
         }
-        let out = Command::new(&self.exe)
+        let out = crate::proc::no_window(Command::new(&self.exe))
             .args(["connect", &serial])
             .output()
             .context("无法执行 adb connect（是否未安装 adb？）")?;
@@ -95,7 +95,7 @@ impl Adb {
 
     /// 查询设备状态：device / offline / unknown。
     pub fn state(&self, serial: &str) -> Result<String> {
-        let out = Command::new(&self.exe)
+        let out = crate::proc::no_window(Command::new(&self.exe))
             .args(["-s", serial, "get-state"])
             .output()
             .context("无法执行 adb get-state")?;
@@ -111,7 +111,7 @@ impl Adb {
     /// 失败则尝试直接 `cat`（已 root 的设备）。
     pub fn pull_file(&self, serial: &str, pkg: &str, device_path: &str) -> Result<Vec<u8>> {
         // 尝试 1：run-as（最常见，无需 root）
-        let out = Command::new(&self.exe)
+        let out = crate::proc::no_window(Command::new(&self.exe))
             .args([
                 "-s",
                 serial,
@@ -127,7 +127,7 @@ impl Adb {
             return Ok(out.stdout);
         }
         // 尝试 2：直接 cat（root 设备 / 已授权）
-        let out2 = Command::new(&self.exe)
+        let out2 = crate::proc::no_window(Command::new(&self.exe))
             .args(["-s", serial, "exec-out", "cat", device_path])
             .output()
             .context("无法执行 adb exec-out cat")?;

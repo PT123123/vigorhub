@@ -3,6 +3,13 @@
 //! 存入本地 JSON，并在 GPUI 窗口里展示训练 / 睡眠 / 心率的汇总与图表。
 //! 同时提供系统托盘（显示/隐藏/同步/退出）与开机自启（注册表 Run 键）。
 
+// 本程序是 GUI 应用，exe 必须以「Windows GUI 子系统」链接。
+// 不加这一行，默认按「控制台子系统」链接：Windows 每次启动它（双击、开机自启、
+// 托盘重启）都会分配一个控制台，桌面上就多出一个黑框 cmd 窗口。
+// 加了之后进程没有控制台；子进程（netsh / powershell / adb）另由 src/proc.rs
+// 用 CREATE_NO_WINDOW 挡住，避免它们反过来开窗口。
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod adb;
 mod autostart;
 mod aw;
@@ -14,6 +21,7 @@ mod instance;
 mod lan;
 mod model;
 mod notify;
+mod proc;
 mod report;
 mod report_push;
 mod sources;
@@ -42,17 +50,22 @@ fn main() {
     // 版本化部署每次换目录，旧 exe 从不被覆盖。先请仍在运行的旧实例走正常退出
     // 链路（释放托盘 / 端口 / 后台线程 / state.json），再读状态、开窗口，避免
     // 「跑了新版却还是旧界面」和两个实例抢同一份资源。
-    let retired = crate::instance::retire_legacy_instances();
+    let outcome = crate::instance::retire_legacy_instances();
 
     // 读回上次落盘的数据（重置连接状态，启动时尚未连上手机）
     let mut model = store::load();
-    if !retired.is_empty() {
-        let pids = retired
+    if !outcome.retired.is_empty() {
+        let pids = outcome
+            .retired
             .iter()
             .map(u32::to_string)
             .collect::<Vec<_>>()
             .join(", ");
         model.log("ok", format!("旧版本实例已优雅退出（pid: {pids}）"));
+    }
+    // 没退干净的旧实例：主程序是 GUI 程序，没有控制台可打印，告警写进界面日志。
+    for w in &outcome.warnings {
+        model.log("warn", w.clone());
     }
     model.connected = false;
     model.status = "未连接".to_string();
@@ -172,7 +185,12 @@ fn main() {
                 .detach();
 
                 if let Err(e) = crate::tray::create_tray() {
-                    eprintln!("托盘图标创建失败：{e}");
+                    // 托盘建不出来是用户看得见的故障：写进界面日志
+                    // （主程序是 GUI 程序，没有控制台可打印）。
+                    let msg = format!("托盘图标创建失败：{e}");
+                    if let Some(me) = model_entity.as_ref() {
+                        let _ = me.update(cx, |m, _cx| m.log("warn", msg.clone()));
+                    }
                 }
 
                 // 初始化局域网同步：主线程 dispatch 任务接收 LAN 事件，并启动发现 + 伴随服务器
@@ -195,7 +213,11 @@ fn main() {
                     if autostart_lan {
                         // 端口被占用时由程序自动顺延并把真实端口回写模型，不依赖外部脚本。
                         if let Err(e) = crate::lan::start_server(preferred_port) {
-                            eprintln!("局域网服务启动失败：{e}");
+                            // 服务起不来要看得见：写进界面日志（没有控制台可打印）。
+                            let msg = format!("局域网服务启动失败：{e}");
+                            let _ = app.update(|app| {
+                                lan_entity.update(app, |m, _cx| m.log("warn", msg.clone()));
+                            });
                         }
                     }
                     while let Ok(ev) = rx.recv().await {
@@ -258,6 +280,11 @@ fn main() {
                                     } => crate::report_push::handle_delivered(
                                         m, target, ok, error,
                                     ),
+                                    // 本机 toast 没弹出来：写进界面日志（程序没有控制台可打印）。
+                                    crate::report_push::ReportEvent::NotifyFailed(msg) => {
+                                        m.log("warn", msg);
+                                        true
+                                    }
                                 };
                                 if changed {
                                     let _ = store::save(m);

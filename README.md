@@ -20,13 +20,14 @@
 - ⚙️ **「设置」页集中开关**：自动同步 / 局域网伴随服务 / 开机自启 / 状态报告推送都能单独关闭，关闭后重启仍保持关闭
 - 💾 本地持久化（再次打开自动回显上次数据）
 - 📌 系统托盘常驻（右键菜单：显示窗口 / 隐藏窗口 / 立即同步 / 退出）
+- 🪟 **启动无黑框**：exe 以 Windows **GUI 子系统**链接，双击 / 开机自启 / 托盘重启都不会再弹出 cmd 控制台窗口；它自己拉起的 `adb` / `netsh` / `powershell` 也统一 `CREATE_NO_WINDOW`，不闪窗口
 - 🚀 **首次运行默认开机自启**（写入注册表 `Run` 键）；界面右上角可关闭，之后永久尊重用户选择
 - 🌐 局域网同步（LAN sync）：桌面常驻 HTTP 伴随服务器接收手机推送，同时可主动「拉取」手机数据；参考 LocalSend 的 UDP 组播发现 + Quire 的伴随服务器模型
 - ⏱️ **ActivityWatch 使用数据接入**：桌面使用数据由 aw-qtui 内嵌 relay 推送（`Snapshot.aw`），手机 ActivityWatch 走 adb 端口转发拉取；AFK 自动裁剪、增量幂等，无需改动 ActivityWatch 本身
 - 🌙 **深空玻璃界面**：墨蓝近黑底 + 薄荷青 / 电光蓝双主色，大圆角浮层卡片、细描边、分段控件与真开关；配色与视觉尺度集中在 `src/ui/theme.rs`，可复用视觉组件集中在 `src/ui/components.rs`，Windows 原生标题栏也强制沉浸暗色
 - 🎨 自带应用图标：exe / 任务栏 / 托盘 / 侧边栏共用同一套「心电波形」图案
 - 🛠️ 提供 `just` 任务（`build` / `run` / `clean` / `test` / `icon` / `release` / `bump-version` / `deploy` / `run-workshop`），部署到版本化目录 `C:\workshop\vigorhub-<版本>`
-- 🧪 内置 107 个单元测试覆盖数据解析、去重合并、来源标注、端口顺延、自动同步、图表聚合、ActivityWatch 接入与事件分页翻页逻辑
+- 🧪 内置 115 个单元测试覆盖数据解析、去重合并、来源标注、端口顺延、自动同步、图表聚合、ActivityWatch 接入与事件分页翻页逻辑
 
 ---
 

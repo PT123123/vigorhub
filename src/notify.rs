@@ -12,6 +12,9 @@
 //! 标题正文里的引号 / 尖括号也不会被 shell 解析出问题。
 //!
 //! 调用方（[`crate::report_push`]）只在后台线程里调 [`show`]，不阻塞主线程。
+//!
+//! 主程序是 GUI 子系统（没有控制台），所以子进程一律带 `CREATE_NO_WINDOW`
+//! 启动——否则 `powershell.exe` 会自己开一个黑框窗口闪一下。
 
 use std::process::Command;
 
@@ -20,12 +23,15 @@ use std::process::Command;
 pub type NotifyResult = Result<(), String>;
 
 /// 弹一条系统通知（不等结果）。内部起后台线程，绝不阻塞调用方。
-pub fn show(title: &str, body: &str) {
+///
+/// 失败时调用 `on_error` 把原因交回调用方（通常是主线程的模型日志）——
+/// 本程序没有控制台可打印，告警必须走界面日志才看得见。
+pub fn show(title: &str, body: &str, on_error: impl FnOnce(String) + Send + 'static) {
     let title = title.to_string();
     let body = body.to_string();
     std::thread::spawn(move || {
         if let Err(e) = show_blocking(&title, &body) {
-            eprintln!("[notify] 桌面通知失败：{e}");
+            on_error(format!("桌面通知失败：{e}"));
         }
     });
 }
@@ -36,7 +42,7 @@ pub fn show_blocking(title: &str, body: &str) -> NotifyResult {
     {
         let script = build_script(title, body);
         let encoded = utf16le_base64(&script);
-        let mut cmd = Command::new(powershell_path());
+        let mut cmd = crate::proc::no_window(Command::new(powershell_path()));
         cmd.args([
             "-NoProfile",
             "-NonInteractive",

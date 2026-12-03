@@ -53,6 +53,10 @@ pub enum ReportEvent {
         ok: bool,
         error: Option<String>,
     },
+    /// 本机系统通知（toast）没弹出来。
+    ///
+    /// 主程序是 GUI 程序，没有控制台可打印，失败原因必须回到主线程写进界面日志。
+    NotifyFailed(String),
 }
 
 static REPORT_TX: Mutex<Option<Sender<ReportEvent>>> = Mutex::new(None);
@@ -293,7 +297,10 @@ pub fn deliver(model: &mut AppModel, report: StatusReport, manual: bool) {
     }
 
     // 2) Windows：弹系统通知（正文与手机通知完全一致）。
-    crate::notify::show(&report.title, &report.body());
+    // toast 在后台线程里弹，失败原因通过事件回到主线程写进界面日志。
+    crate::notify::show(&report.title, &report.body(), |err| {
+        send_event(ReportEvent::NotifyFailed(err));
+    });
     model.log(
         "ok",
         format!(
@@ -434,6 +441,17 @@ mod tests {
     use super::*;
     use crate::model::SleepNight;
 
+    /// 这些测试共用进程级全局（`RUNTIME` 里存着 `suppress_until` / `pending` 等）。
+    /// 一个测试的 `deliver()` 会把 `suppress_until` 清零、另一个测试正在断言它，
+    /// 并行跑就会互相踩（表现是随机失败，还会让全局锁 poisoned 连累后面的测试）。
+    /// 用一把测试专用锁把碰全局的测试串起来。
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    /// 拿到串行锁；poisoned 也照常继续——一个断言失败不该连累别的测试。
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn model_with_sleep() -> AppModel {
         let mut m = AppModel::new();
         m.sleeps = vec![SleepNight {
@@ -461,16 +479,19 @@ mod tests {
 
     #[test]
     fn empty_window_is_suppressed_instead_of_pushed() {
+        let _serial = serial();
         let mut m = AppModel::new(); // 什么都没有
         let changed = handle_due(&mut m);
         assert!(!changed, "没有数据时不该改动模型");
         assert!(m.report_last.is_none(), "没有数据时不该产生报告");
-        let rt = RUNTIME.lock().unwrap();
-        assert!(rt.suppress_until > 0, "应该抑制一段时间再试");
+        // 先把值取出来、放开锁再断言：断言失败不会把全局锁搞成 poisoned。
+        let suppress_until = RUNTIME.lock().unwrap().suppress_until;
+        assert!(suppress_until > 0, "应该抑制一段时间再试");
     }
 
     #[test]
     fn delivery_records_report_in_model() {
+        let _serial = serial();
         let mut m = model_with_sleep();
         let report = report::build_report(&m, 5, today_epoch_day());
         assert!(report.has_data);
@@ -483,6 +504,7 @@ mod tests {
 
     #[test]
     fn history_is_trimmed_to_the_cap() {
+        let _serial = serial();
         let mut m = model_with_sleep();
         let report = report::build_report(&m, 5, today_epoch_day());
         for _ in 0..(MAX_HISTORY + 5) {

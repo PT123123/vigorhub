@@ -157,7 +157,7 @@ fn phone_endpoints() -> Vec<Endpoint> {
     let devices = list_adb_devices(&adb.exe);
     for (i, serial) in devices.into_iter().enumerate() {
         let local_port = PHONE_FORWARD_BASE_PORT + i as u16;
-        let fwd = std::process::Command::new(&adb.exe)
+        let fwd = crate::proc::no_window(std::process::Command::new(&adb.exe))
             .args(["-s", &serial, "forward", &format!("tcp:{local_port}"), "tcp:5600"])
             .output();
         let forward_ok = fwd.map(|o| o.status.success()).unwrap_or(false);
@@ -211,7 +211,10 @@ fn phone_endpoint_result(
 
 /// `adb devices` → 处于 `device` 状态的序列号列表。
 fn list_adb_devices(exe: &std::path::Path) -> Vec<String> {
-    let Ok(out) = std::process::Command::new(exe).args(["devices"]).output() else {
+    let Ok(out) = crate::proc::no_window(std::process::Command::new(exe))
+        .args(["devices"])
+        .output()
+    else {
         return Vec::new();
     };
     String::from_utf8_lossy(&out.stdout)
