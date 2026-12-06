@@ -1,6 +1,15 @@
-//! 桌面小组件（今日碎片 / 昨晚睡眠）——**独立进程**（`vigorhub-widget.exe`）。
+//! 桌面组件**引擎**（`vigorhub-widget.exe` 的独立进程实现）。
 //!
-//! ## 进程分工（2026-12-06）
+//! ## 架构分层（对标 Rainmeter 的「程序 + 皮肤」，2026-12-07 重构）
+//! - 本模块 = 引擎：进程/单实例、N 个卡片窗口、GPU 渲染设备、分层呈现、
+//!   拖动与点击、按皮肤 id 的位置持久化、桌面层级、DPI、数据监视与生命周期。
+//!   引擎**不知道任何具体皮肤的内容**，只遍历 [`crate::widget_skins::SKINS`]。
+//! - [`crate::widget_skins`] = 皮肤层：每块卡片的尺寸/默认位置/标题点击区/
+//!   绘制函数与视图模型。新增组件 = 写一个 `draw_xxx` + 注册一项 `SkinSpec`，
+//!   引擎自动建窗/拖动/持久化。
+//! - [`crate::widget_layout`] = 数据层：从 `AppModel` 聚合原始快照。
+//!
+//! ## 进程分工（2026-06 起）
 //! 主程序（vigorhub.exe）只管同步 / 托盘 / 主界面 / 数据落盘（state.json）；
 //! 小组件进程只读 `state.json`，拥有自己的 D3D11/D2D 设备、窗口、拖动和位置
 //! 持久化，不占主进程的 UI / 事件循环。数据流单向：主程序写盘 →
@@ -26,9 +35,10 @@
 //! - **拖动**：自实现（`SetCapture` + 手动 `SetWindowPos`），整卡可拖、鼠标
 //!   事件不漏给桌面图标层（系统 HTCAPTION 会连带触发桌面框选）。
 //!   标题小块是点击 → 按窗口标题唤醒主程序窗口（无 IPC 通道）。
-//! - **位置持久化**：物理屏幕绝对坐标（`widget_pos.json` v4；v3 及更早回退默认）。
+//! - **位置持久化**：物理屏幕绝对坐标，v5 起按皮肤 id 存
+//!   （`widget_pos.json`：`{"v":5,"positions":{"fragment":[...]}}`；v4 自动迁移）。
 //! - **维护**（2 秒一次）：重新锚定宿主（explorer 重启会换新 Progman）、
-//!   贴回桌面之上、窗口丢失则重建。
+//!   窗口丢失则重建并一次性贴回桌面之上；正常运行时**不做任何 z 序修补**。
 //!
 //! 仅 Windows 有效；非 Windows 提供不报错的空实现（同 autostart.rs）。
 
@@ -90,10 +100,8 @@ mod imp {
     };
 
     use crate::model::AppModel;
-    use crate::widget_layout as wl;
-    use crate::widget_layout::frame::{
-        FRAG_POS, FRAG_RIGHT, FRAG_SIZE, SLEEP_POS, SLEEP_RIGHT, SLEEP_SIZE,
-    };
+    use crate::widget_layout::WidgetSnapshot;
+    use crate::widget_skins::{self as ws, DRAG_H, FONT_FAMILY};
 
     const WIDGET_CLASS_NAME: &str = "vigorhub_widget2";
 
@@ -102,15 +110,12 @@ mod imp {
     /// 小组件进程退出请求（主程序经 WM_CLOSE 置位，主循环看到后退出）。
     static QUIT: AtomicBool = AtomicBool::new(false);
 
-    /// 卡片窗口是否已创建完成（创建过程中的 WM_MOVE 不写入持久化）。
-    static PINNED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+    /// 全部卡片窗口是否已创建完成（创建过程中的 WM_MOVE 不写入持久化）。
+    static READY: AtomicBool = AtomicBool::new(false);
 
-    /// 拖动中的最新位置（屏幕坐标），停稳后落盘。
-    static MOVED_FRAG: Mutex<Option<(i32, i32)>> = Mutex::new(None);
-    static MOVED_SLEEP: Mutex<Option<(i32, i32)>> = Mutex::new(None);
-
-    /// 命中测试几何（WndProc 用）：(w, h) per card index。
-    static CARD_GEOM: Mutex<[(i32, i32); 2]> = Mutex::new([(0, 0), (0, 0)]);
+    /// 拖动/移动后待落盘的位置：(皮肤索引, 物理屏幕坐标)。
+    /// 引擎不关心具体是哪块皮肤——按 `SKINS[index].id` 写入持久化。
+    static MOVED: Mutex<Vec<(usize, (i32, i32))>> = Mutex::new(Vec::new());
 
     /// 某屏幕坐标所在显示器的真实 DPI 缩放（Per-Monitor-V2）。
     /// 只用物理坐标问系统（MonitorFromPoint + GetDpiForMonitor 的有效 DPI），
@@ -150,36 +155,32 @@ mod imp {
 
     // ================================================================ 位置持久化
 
-    /// 卡片位置（**物理屏幕绝对坐标**，v4 语义；与显示器 DPI 无关、重启不漂）。
-    #[derive(Serialize, Deserialize, Clone, Copy, Default)]
-    struct WidgetPos {
+    /// 位置存档（**物理屏幕绝对坐标**）。v5 起按皮肤 id 存，引擎不绑定具体皮肤：
+    /// ```json
+    /// { "v": 5, "positions": { "fragment": [1203, 383], "sleep": [1880, 70] } }
+    /// ```
+    /// v4 及更早是固定 `fragment`/`sleep` 两个字段，读取时自动迁移。
+    #[derive(Serialize, Deserialize, Clone, Default)]
+    struct WidgetPosStore {
         #[serde(default)]
         v: u32,
-        fragment: (i32, i32),
-        sleep: (i32, i32),
+        #[serde(default)]
+        positions: std::collections::HashMap<String, (i32, i32)>,
+        /// v4 兼容字段（读旧档用；写出时省略）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fragment: Option<(i32, i32)>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sleep: Option<(i32, i32)>,
     }
 
-    const POS_VERSION: u32 = 4;
+    const POS_VERSION: u32 = 5;
 
     fn pos_path() -> std::path::PathBuf {
         crate::store::data_dir().join("widget_pos.json")
     }
 
-    fn load_saved_pos() -> Option<WidgetPos> {
-        let text = std::fs::read_to_string(pos_path()).ok()?;
-        serde_json::from_str(&text).ok()
-    }
-
-    fn save_pos(pos: &WidgetPos) {
-        let Ok(json) = serde_json::to_string_pretty(pos) else {
-            return;
-        };
-        let _ = std::fs::write(pos_path(), json);
-    }
-
-    /// 目标位置：v4 存档（物理屏幕坐标）直接用；旧版本文件语义不同，回退默认。
-    /// 位置是否落在某块真实显示器上（系统动画瞬态可能把窗口挪到显示器
-    /// 之间的空隙坐标；这种垃圾值绝不能进持久化复原路径）。
+    /// 位置是否落在某块真实显示器上（系统瞬态可能产生屏外垃圾坐标；
+    /// 这种值绝不能进持久化复原路径）。
     fn pos_on_monitor(x: i32, y: i32) -> bool {
         use windows::Win32::Foundation::POINT as WPoint;
         use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONULL};
@@ -188,24 +189,57 @@ mod imp {
         !mon.is_invalid()
     }
 
-    fn target_pos() -> WidgetPos {
-        let fallback = WidgetPos {
-            v: POS_VERSION,
-            fragment: FRAG_POS,
-            sleep: SLEEP_POS,
-        };
-        let pos = match load_saved_pos() {
-            Some(p) if p.v >= POS_VERSION
-                && pos_on_monitor(p.fragment.0, p.fragment.1)
-                && pos_on_monitor(p.sleep.0, p.sleep.1) =>
-            {
-                p
+    /// 归一化：v4→v5 迁移；补齐缺失皮肤（默认位置）；无效坐标回退默认。
+    /// `valid` 可注入，便于单测（真实路径传 [`pos_on_monitor`]）。
+    fn normalize_store(
+        mut store: WidgetPosStore,
+        valid: impl Fn(i32, i32) -> bool,
+    ) -> WidgetPosStore {
+        // 仅 v4 的遗留字段语义与当前一致（物理屏幕坐标）；v3 及更早不可靠，回退默认。
+        if store.v == 4 {
+            if let Some(p) = store.fragment.take() {
+                store.positions.entry("fragment".to_string()).or_insert(p);
             }
-            _ => fallback,
-        };
-        save_pos(&pos);
-        pos
+            if let Some(p) = store.sleep.take() {
+                store.positions.entry("sleep".to_string()).or_insert(p);
+            }
+            store.v = POS_VERSION;
+        }
+        for spec in ws::SKINS {
+            let keep = store
+                .positions
+                .get(spec.id)
+                .copied()
+                .filter(|&(x, y)| valid(x, y));
+            store
+                .positions
+                .insert(spec.id.to_string(), keep.unwrap_or(spec.default_pos));
+        }
+        store.fragment = None;
+        store.sleep = None;
+        store
     }
+
+    fn load_pos_store() -> WidgetPosStore {
+        let parsed: WidgetPosStore = std::fs::read_to_string(pos_path())
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        let store = normalize_store(parsed, pos_on_monitor);
+        let Ok(json) = serde_json::to_string_pretty(&store) else {
+            return store.clone();
+        };
+        let _ = std::fs::write(pos_path(), json);
+        store
+    }
+
+    fn save_pos(store: &WidgetPosStore) {
+        let Ok(json) = serde_json::to_string_pretty(store) else {
+            return;
+        };
+        let _ = std::fs::write(pos_path(), json);
+    }
+
 
     // ================================================================ 数据来源（state.json）
 
@@ -298,7 +332,7 @@ mod imp {
                 return Some(f.clone());
             }
             unsafe {
-                let family: Vec<u16> = wl::FONT_FAMILY
+                let family: Vec<u16> = FONT_FAMILY
                     .encode_utf16()
                     .chain(std::iter::once(0))
                     .collect();
@@ -331,6 +365,8 @@ mod imp {
     // ================================================================ 卡片窗口
 
     struct Card {
+        /// 该卡对应的皮肤注册表索引（`SKINS[index]`）。
+        index: usize,
         hwnd: HWND,
         w: i32,
         h: i32,
@@ -346,11 +382,12 @@ mod imp {
 
     impl Card {
         fn create(gpu: &Gpu, index: usize, screen_pos: (i32, i32)) -> Option<Card> {
-            // 卡片尺寸按 96dpi 逻辑设计；本进程（manifest 声明 PMv2）窗口必须
-            // 用物理像素创建——尺寸按目标点所在显示器的真实 DPI 换算；
-            // 位置本身已是物理屏幕坐标（v4 持久化语义）。
+            // 尺寸/位置按皮肤定义（96dpi 逻辑）；本进程（manifest 声明 PMv2）
+            // 窗口必须用物理像素创建——按目标点所在显示器的真实 DPI 换算。
+            // 位置本身已是物理屏幕坐标（v5 持久化语义）。
+            let spec = &ws::SKINS[index];
             let s = scale_at(screen_pos.0, screen_pos.1);
-            let (w_log, h_log) = if index == 0 { FRAG_SIZE } else { SLEEP_SIZE };
+            let (w_log, h_log) = spec.size;
             let w = (w_log * s).round() as i32;
             let h = (h_log * s).round() as i32;
             let (px, py) = screen_pos;
@@ -362,10 +399,13 @@ mod imp {
                         .unwrap_or(std::ptr::null_mut()),
                 );
                 let class_name: Vec<u16> = format!("{WIDGET_CLASS_NAME}\0").encode_utf16().collect();
+                // 窗口标题用皮肤名字（调试/悬停提示时可读；类名仍是统一的引擎类）
+                let window_title: Vec<u16> =
+                    format!("{}\0", spec.title).encode_utf16().collect();
                 let hwnd = match CreateWindowExW(
                     WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                     PCWSTR(class_name.as_ptr()),
-                    PCWSTR(class_name.as_ptr()),
+                    PCWSTR(window_title.as_ptr()),
                     windows::Win32::UI::WindowsAndMessaging::WS_POPUP,
                     px,
                     py,
@@ -486,6 +526,7 @@ mod imp {
                 let old_bmp = SelectObject(mem_dc, HGDIOBJ(dib.0));
 
                 Some(Card {
+                    index,
                     hwnd,
                     w,
                     h,
@@ -607,13 +648,13 @@ mod imp {
     }
 
     /// D2D 绘制辅助（借用共享设备上下文）。
-    struct FrameD2D<'a> {
+    pub(crate) struct FrameD2D<'a> {
         ctx: &'a ID2D1DeviceContext,
         gpu: &'a Gpu,
     }
 
     impl FrameD2D<'_> {
-        fn brush(&self, rgba: [u8; 4]) -> Option<ID2D1SolidColorBrush> {
+        pub(crate) fn brush(&self, rgba: [u8; 4]) -> Option<ID2D1SolidColorBrush> {
             unsafe {
                 self.ctx
                     .CreateSolidColorBrush(
@@ -629,7 +670,7 @@ mod imp {
             }
         }
 
-        fn fill_rounded(&self, x: f32, y: f32, w: f32, h: f32, r: f32, rgba: [u8; 4]) {
+        pub(crate) fn fill_rounded(&self, x: f32, y: f32, w: f32, h: f32, r: f32, rgba: [u8; 4]) {
             let Some(brush) = self.brush(rgba) else {
                 return;
             };
@@ -650,7 +691,7 @@ mod imp {
             }
         }
 
-        fn stroke_rounded(&self, x: f32, y: f32, w: f32, h: f32, r: f32, rgba: [u8; 4], width: f32) {
+        pub(crate) fn stroke_rounded(&self, x: f32, y: f32, w: f32, h: f32, r: f32, rgba: [u8; 4], width: f32) {
             let Some(brush) = self.brush(rgba) else {
                 return;
             };
@@ -673,7 +714,7 @@ mod imp {
             }
         }
 
-        fn text(&self, x: f32, y: f32, s: &str, size: f32, bold: bool, rgba: [u8; 4]) {
+        pub(crate) fn text(&self, x: f32, y: f32, s: &str, size: f32, bold: bool, rgba: [u8; 4]) {
             let Some(format) = self.gpu.text_format(size, bold) else {
                 return;
             };
@@ -723,20 +764,22 @@ mod imp {
                 if idx < 0 {
                     return LRESULT(-1); // HTTRANSPARENT
                 }
-                let idx = (idx as usize).min(1);
+                let idx = idx as usize;
+                let Some(spec) = ws::SKINS.get(idx) else {
+                    return LRESULT(-1);
+                };
                 // lParam = 屏幕坐标；转客户区（物理像素）
                 let mut pt = POINT {
                     x: (lparam.0 & 0xFFFF) as i16 as i32,
                     y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
                 };
                 let _ = ScreenToClient(hwnd, &mut pt);
-                let (w, h) = CARD_GEOM.lock().unwrap()[idx];
-                // 圆角矩形几何（物理像素）：圆角外 → 穿透；其余整卡收消息
+                // 几何由皮肤定义 + 本窗 DPI 推出（物理像素），引擎不再维护索引表
                 let s = win_scale(hwnd);
+                let (wf, hf) = (spec.size.0 * s, spec.size.1 * s);
                 let r = 12.0 * s;
                 let x = pt.x as f32;
                 let y = pt.y as f32;
-                let (wf, hf) = (w as f32, h as f32);
                 let inside = if x < r && y < r {
                     (x - r).powi(2) + (y - r).powi(2) <= r * r
                 } else if x > wf - r && y < r {
@@ -821,12 +864,9 @@ mod imp {
                         if drag.moved && idx >= 0 {
                             let mut fr = RECT::default();
                             let _ = GetWindowRect(hwnd, &mut fr);
-                            let (lx, ly) = (fr.left, fr.top);
-                            if idx == 0 {
-                                *MOVED_FRAG.lock().unwrap() = Some((lx, ly));
-                            } else {
-                                *MOVED_SLEEP.lock().unwrap() = Some((lx, ly));
-                            }
+                            let mut q = MOVED.lock().unwrap();
+                            q.retain(|(i, _)| *i != idx as usize);
+                            q.push((idx as usize, (fr.left, fr.top)));
                         }
                         if !drag.moved && idx >= 0 {
                             // 没有拖动 = 点击：标题区域唤醒主窗口（物理像素换算）
@@ -834,9 +874,13 @@ mod imp {
                             let _ = GetCursorPos(&mut p);
                             let _ = ScreenToClient(hwnd, &mut p);
                             let s = win_scale(hwnd);
-                            let title_w = (if idx == 0 { 75.0 } else { 90.0 }) * s;
+                            let title_w = ws::SKINS
+                                .get(idx as usize)
+                                .map(|sp| sp.title_click_w)
+                                .unwrap_or(0.0)
+                                * s;
                             if p.y >= 0
-                                && (p.y as f32) < wl::frame::DRAG_H as f32 * s
+                                && (p.y as f32) < DRAG_H * s
                                 && p.x >= 0
                                 && (p.x as f32) <= title_w
                             {
@@ -869,7 +913,7 @@ mod imp {
             windows::Win32::UI::WindowsAndMessaging::WM_WINDOWPOSCHANGING => {
                 let wp = lparam.0 as *mut windows::Win32::UI::WindowsAndMessaging::WINDOWPOS;
                 if !wp.is_null()
-                    && PINNED[(idx.max(0) as usize).min(1)].load(Ordering::Relaxed)
+                    && READY.load(Ordering::Relaxed)
                     && DRAG.lock().unwrap().map(|d| d.hwnd) != Some(hwnd)
                     && (unsafe { (*wp).flags }
                         & windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE)
@@ -903,16 +947,14 @@ mod imp {
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
             WM_MOVE => {
-                // 顶层窗口的 WM_MOVE lparam 是**物理**屏幕坐标；v4 持久化
+                // 顶层窗口的 WM_MOVE lparam 是**物理**屏幕坐标；v5 持久化
                 // 直接存物理坐标（跨显示器 DPI 都无歧义），无需换算。
-                if idx >= 0 && PINNED[(idx as usize).min(1)].load(Ordering::Relaxed) {
+                if idx >= 0 && READY.load(Ordering::Relaxed) {
                     let x = (lparam.0 & 0xFFFF) as i16 as i32;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                    if idx == 0 {
-                        *MOVED_FRAG.lock().unwrap() = Some((x, y));
-                    } else {
-                        *MOVED_SLEEP.lock().unwrap() = Some((x, y));
-                    }
+                    let mut q = MOVED.lock().unwrap();
+                    q.retain(|(i, _)| *i != idx as usize);
+                    q.push((idx as usize, (x, y)));
                 }
                 LRESULT(0)
             }
@@ -940,129 +982,29 @@ mod imp {
 
     // ================================================================ 卡片集合与渲染
 
-    struct CardPair {
-        frag: Card,
-        sleep: Card,
-    }
-
-    fn create_cards(gpu: &Gpu) -> Option<CardPair> {
-        let pos = target_pos();
-        // 命中测试几何按**物理像素**（与 WM_NCHITTEST 的客户坐标一致），
-        // 两张卡按各自目标点所在显示器的 DPI 换算。
-        let (sf, ss) = (
-            scale_at(pos.fragment.0, pos.fragment.1),
-            scale_at(pos.sleep.0, pos.sleep.1),
-        );
-        {
-            let mut geom = CARD_GEOM.lock().unwrap();
-            geom[0] = (
-                (FRAG_SIZE.0 * sf).round() as i32,
-                (FRAG_SIZE.1 * sf).round() as i32,
-            );
-            geom[1] = (
-                (SLEEP_SIZE.0 * ss).round() as i32,
-                (SLEEP_SIZE.1 * ss).round() as i32,
-            );
+    fn create_cards(gpu: &Gpu, store: &WidgetPosStore) -> Vec<Card> {
+        let mut cards: Vec<Card> = Vec::new();
+        for (index, spec) in ws::SKINS.iter().enumerate() {
+            let pos = store
+                .positions
+                .get(spec.id)
+                .copied()
+                .unwrap_or(spec.default_pos);
+            if let Some(card) = Card::create(gpu, index, pos) {
+                cards.push(card);
+            } else {
+                eprintln!("widget: card {index} ({}) create failed", spec.id);
+            }
         }
-        let frag = Card::create(gpu, 0, pos.fragment)?;
-        let sleep = Card::create(gpu, 1, pos.sleep)?;
-        PINNED[0].store(true, Ordering::Relaxed);
-        PINNED[1].store(true, Ordering::Relaxed);
-        Some(CardPair { frag, sleep })
+        cards
     }
 
-    fn render_all(gpu: &Gpu, cards: &CardPair, snapshot: &wl::WidgetSnapshot) {
-        render_fragment(gpu, &cards.frag, snapshot);
-        render_sleep(gpu, &cards.sleep, snapshot);
-    }
-
-    fn render_fragment(gpu: &Gpu, card: &Card, snapshot: &wl::WidgetSnapshot) {
-        let v = wl::fragment_view(snapshot);
-        card.present(gpu, |f| {
-            // 半透明深色玻璃（预乘 alpha 由分层窗口呈现）
-            f.fill_rounded(0.0, 0.0, FRAG_SIZE.0, FRAG_SIZE.1, 12.0, [18, 28, 44, 96]);
-            f.stroke_rounded(
-                0.5,
-                0.5,
-                FRAG_SIZE.0 - 1.0,
-                FRAG_SIZE.1 - 1.0,
-                12.0,
-                [255, 255, 255, 54],
-                1.0,
-            );
-            f.text(14.0, 7.0, "今日碎片", 11.0, true, [244, 248, 255, 255]);
-            f.text(
-                wl::right_x(&v.updated, 8.0, FRAG_RIGHT) as f32,
-                9.0,
-                &v.updated,
-                8.0,
-                false,
-                [158, 175, 198, 255],
-            );
-            f.text(14.0, 27.0, &v.days_label, 8.0, false, [196, 210, 228, 255]);
-            for (i, rgba) in v.cells.iter().enumerate() {
-                let (x, y) = wl::cell_xy(i);
-                f.fill_rounded(x, y, wl::frame::CELL_SIZE, wl::frame::CELL_SIZE, 3.0, *rgba);
-            }
-            f.text(14.0, 191.0, &v.sleep_line, 9.0, false, [57, 214, 176, 255]);
-        });
-    }
-
-    fn render_sleep(gpu: &Gpu, card: &Card, snapshot: &wl::WidgetSnapshot) {
-        let v = wl::sleep_view(snapshot);
-        card.present(gpu, |f| {
-            f.fill_rounded(0.0, 0.0, SLEEP_SIZE.0, SLEEP_SIZE.1, 12.0, [18, 28, 44, 96]);
-            f.stroke_rounded(
-                0.5,
-                0.5,
-                SLEEP_SIZE.0 - 1.0,
-                SLEEP_SIZE.1 - 1.0,
-                12.0,
-                [255, 255, 255, 54],
-                1.0,
-            );
-            f.text(18.0, 11.0, "昨晚睡眠", 12.0, true, [244, 248, 255, 255]);
-            f.text(
-                wl::right_x(&v.range_label, 9.0, SLEEP_RIGHT) as f32,
-                14.0,
-                &v.range_label,
-                9.0,
-                false,
-                [196, 210, 228, 255],
-            );
-            f.text(18.0, 34.0, &v.total_label, 30.0, true, [57, 214, 176, 255]);
-            f.text(
-                wl::right_x(&v.date_label, 9.0, SLEEP_RIGHT) as f32,
-                88.0,
-                &v.date_label,
-                9.0,
-                false,
-                [158, 175, 198, 255],
-            );
-            let by = wl::frame::BAR_Y;
-            let bx = wl::frame::BAR_X;
-            f.fill_rounded(bx, by, v.deep_w, 10.0, 5.0, wl::STAGE_DEEP);
-            f.fill_rounded(bx + v.deep_w, by, v.light_w, 10.0, 5.0, wl::STAGE_LIGHT);
-            f.fill_rounded(bx + v.deep_w + v.light_w, by, v.rem_w, 10.0, 5.0, wl::STAGE_REM);
-            f.text(18.0, 140.0, &v.deep_label, 10.0, true, wl::STAGE_DEEP);
-            f.text(124.0, 140.0, &v.light_label, 10.0, true, wl::STAGE_LIGHT);
-            f.text(230.0, 140.0, &v.rem_label, 10.0, true, wl::STAGE_REM);
-            f.text(18.0, 168.0, "近 3 晚", 9.0, false, [158, 175, 198, 255]);
-            for (i, row) in v.rows.iter().enumerate() {
-                let y = 192.0 + 24.0 * i as f32;
-                f.text(18.0, y, &row.date, 9.0, false, [196, 210, 228, 255]);
-                f.fill_rounded(62.0, y + 6.0, row.bar_w, 7.0, 3.0, [91, 140, 255, 255]);
-                f.text(166.0, y, &row.hours, 10.0, true, [244, 248, 255, 255]);
-                f.text(
-                    wl::right_x(&row.range, 8.0, SLEEP_RIGHT) as f32,
-                    y,
-                    &row.range,
-                    8.0,
-                    false,
-                    [196, 210, 228, 255],
-                );
-            }
-        });
+    /// 引擎只做调度：皮肤自己决定画什么（`SkinSpec::draw`）。
+    fn render_all(gpu: &Gpu, cards: &[Card], snapshot: &WidgetSnapshot) {
+        for card in cards {
+            let spec = &ws::SKINS[card.index];
+            card.present(gpu, |f| (spec.draw)(f, snapshot, spec.size));
+        }
     }
 
     // ================================================================ 桌面锚点
@@ -1216,14 +1158,16 @@ mod imp {
             eprintln!("widget: no desktop anchor (Progman) found");
             return;
         };
-        let Some(cards) = create_cards(&gpu) else {
-            eprintln!("widget: card create failed");
+        let store = load_pos_store();
+        let mut cards: Vec<Card> = create_cards(&gpu, &store);
+        if cards.is_empty() {
+            eprintln!("widget: no card created");
             return;
-        };
-        let mut cards: Option<CardPair> = Some(cards);
+        }
+        READY.store(true, Ordering::Relaxed);
         let mut anchor = anchor0;
         unsafe {
-            let h = cards.as_ref().unwrap().frag.hwnd;
+            let h = cards[0].hwnd;
             let mut rc = RECT::default();
             let _ = GetWindowRect(h, &mut rc);
             eprintln!(
@@ -1235,11 +1179,12 @@ mod imp {
 
         // 初次数据：读当前 state.json；读不到就渲染空态（主程序还没起过）
         let mut snapshot = load_model()
-            .map(|m| wl::WidgetSnapshot::grab(&m))
+            .map(|m| WidgetSnapshot::grab(&m))
             .unwrap_or_default();
-        render_all(&gpu, cards.as_ref().unwrap(), &snapshot);
-        cards.as_ref().unwrap().frag.show();
-        cards.as_ref().unwrap().sleep.show();
+        render_all(&gpu, &cards, &snapshot);
+        for card in &cards {
+            card.show();
+        }
         // 立刻贴到桌面之上（否则新窗口会短暂盖住其他窗口）
         place_above_desktop(anchor);
 
@@ -1270,48 +1215,40 @@ mod imp {
                             // 用户在设置页/托盘关掉了组件：进程自退（主程序也会杀我们）
                             break;
                         }
-                        snapshot = wl::WidgetSnapshot::grab(&model);
-                        if let Some(c) = cards.as_ref() {
-                            render_all(&gpu, c, &snapshot);
+                        snapshot = WidgetSnapshot::grab(&model);
+                        if !cards.is_empty() {
+                            render_all(&gpu, &cards, &snapshot);
                         }
                         last_today = snapshot.today();
                     }
                 }
             }
 
-            // 拖动位置落盘（停稳 700ms 后写一次）
-            let dirty =
-                MOVED_FRAG.lock().unwrap().is_some() || MOVED_SLEEP.lock().unwrap().is_some();
-            if dirty && cards.is_some() {
+            // 拖动位置落盘（停稳 700ms 后写一次）：按皮肤 id 存，引擎与具体皮肤无关
+            let dirty = !MOVED.lock().unwrap().is_empty();
+            if dirty && !cards.is_empty() {
                 match pos_dirty_at {
                     Some(t) if t.elapsed() < Duration::from_millis(700) => {}
                     _ => {
-                        let mut pos = load_saved_pos().unwrap_or(WidgetPos {
-                            v: POS_VERSION,
-                            ..Default::default()
-                        });
-                        pos.v = POS_VERSION;
-                        if let Some((x, y)) = MOVED_FRAG.lock().unwrap().take() {
-                            pos.fragment = (x, y);
+                        let mut store = load_pos_store();
+                        let pending: Vec<(usize, (i32, i32))> =
+                            MOVED.lock().unwrap().drain(..).collect();
+                        let mut parts: Vec<String> = Vec::new();
+                        for (idx, (x, y)) in pending {
+                            if let Some(spec) = ws::SKINS.get(idx) {
+                                store.positions.insert(spec.id.to_string(), (x, y));
+                                parts.push(format!("{}={},{}", spec.id, x, y));
+                            }
                         }
-                        if let Some((x, y)) = MOVED_SLEEP.lock().unwrap().take() {
-                            pos.sleep = (x, y);
-                        }
-                        eprintln!(
-                            "widget: persist frag=({},{}) sleep=({},{})",
-                            pos.fragment.0,
-                            pos.fragment.1,
-                            pos.sleep.0,
-                            pos.sleep.1
-                        );
-                        save_pos(&pos);
+                        eprintln!("widget: persist {}", parts.join(" "));
+                        save_pos(&store);
                         pos_dirty_at = None;
                     }
                 }
             }
 
             // 跨天：56 格热力按「今天」滚动
-            let today = wl::WidgetSnapshot {
+            let today = WidgetSnapshot {
                 now_millis: local_now_millis(),
                 ..Default::default()
             }
@@ -1319,8 +1256,8 @@ mod imp {
             if today != last_today {
                 last_today = today;
                 snapshot.now_millis = local_now_millis();
-                if let Some(c) = cards.as_ref() {
-                    render_all(&gpu, c, &snapshot);
+                if !cards.is_empty() {
+                    render_all(&gpu, &cards, &snapshot);
                 }
             }
 
@@ -1333,15 +1270,18 @@ mod imp {
                 if let Some(new_anchor) = find_desktop_anchor() {
                     anchor = new_anchor;
                 }
-                if find_card_hwnds().len() != 2 {
-                    cards = None;
-                    if let Some(c) = create_cards(&gpu) {
-                        render_all(&gpu, &c, &snapshot);
-                        c.frag.show();
-                        c.sleep.show();
+                if find_card_hwnds().len() != ws::SKINS.len() {
+                    cards.clear(); // 销毁旧窗口（Drop：DestroyWindow + 释放 DIB/DC）
+                    let store = load_pos_store();
+                    let new_cards = create_cards(&gpu, &store);
+                    if !new_cards.is_empty() {
+                        render_all(&gpu, &new_cards, &snapshot);
+                        for card in &new_cards {
+                            card.show();
+                        }
                         place_above_desktop(anchor);
-                        cards = Some(c);
                     }
+                    cards = new_cards;
                 }
             }
 
@@ -1351,7 +1291,70 @@ mod imp {
             std::thread::sleep(Duration::from_millis(if dragging { 16 } else { 200 }));
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn store_from(json: &str) -> WidgetPosStore {
+            serde_json::from_str(json).unwrap()
+        }
+
+        fn default_of(id: &str) -> (i32, i32) {
+            crate::widget_skins::SKINS
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| s.default_pos)
+                .unwrap()
+        }
+
+        #[test]
+        fn v4_archive_migrates_to_id_map() {
+            let s = store_from(r#"{"v":4,"fragment":[1203,383],"sleep":[1880,70]}"#);
+            let n = normalize_store(s, |_, _| true);
+            assert_eq!(n.v, 5);
+            assert_eq!(n.positions.get("fragment"), Some(&(1203, 383)));
+            assert_eq!(n.positions.get("sleep"), Some(&(1880, 70)));
+            // 兼容字段用完即弃，不会回写
+            assert!(n.fragment.is_none() && n.sleep.is_none());
+        }
+
+        #[test]
+        fn v3_archive_is_not_migrated() {
+            // v3 的坐标语义与 v4/v5 不同（曾出现混合 DPI 垃圾值），不可信 → 默认
+            let s = store_from(r#"{"v":3,"fragment":[-1800,1300],"sleep":[10,20]}"#);
+            let n = normalize_store(s, |_, _| true);
+            assert_eq!(n.positions.get("fragment"), Some(&default_of("fragment")));
+            assert_eq!(n.positions.get("sleep"), Some(&default_of("sleep")));
+        }
+
+        #[test]
+        fn missing_positions_fall_back_to_skin_defaults() {
+            let s = store_from(r#"{"v":5,"positions":{"fragment":[10,10]}}"#);
+            let n = normalize_store(s, |_, _| true);
+            assert_eq!(n.positions.get("fragment"), Some(&(10, 10)));
+            for spec in crate::widget_skins::SKINS {
+                assert!(n.positions.contains_key(spec.id), "missing key {}", spec.id);
+            }
+            assert_eq!(n.positions.get("sleep"), Some(&default_of("sleep")));
+        }
+
+        #[test]
+        fn invalid_position_is_replaced_and_legacy_fields_are_not_written() {
+            let s = store_from(r#"{"v":5,"positions":{"fragment":[-99999,0],"sleep":[1880,70]}}"#);
+            let n = normalize_store(s, |x, _| x > -5000);
+            assert_eq!(n.positions.get("fragment"), Some(&default_of("fragment")));
+            assert_eq!(n.positions.get("sleep"), Some(&(1880, 70)));
+            let v: serde_json::Value = serde_json::to_value(&n).unwrap();
+            assert_eq!(v["v"], 5);
+            assert!(v.get("fragment").is_none());
+            assert!(v.get("sleep").is_none());
+        }
+    }
 }
+
+#[cfg(windows)]
+pub(crate) use imp::FrameD2D;
 
 #[cfg(not(windows))]
 mod imp {

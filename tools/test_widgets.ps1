@@ -207,11 +207,23 @@ Check "drag moves card by +100,+50" (([Math]::Abs($dl - 100) -le 4) -and ([Math]
 
 $json = $null
 if (Test-Path $posJson) { $json = Get-Content $posJson -Raw | ConvertFrom-Json }
-$persisted = $false
-if ($json -and $json.fragment) {
-    $persisted = (([Math]::Abs([int]$json.fragment[0] - $afterFrag.left) -le 4) -and ([Math]::Abs([int]$json.fragment[1] - $afterFrag.top) -le 4))
+$storedFrag = $null
+$storedSleep = $null
+if ($json) {
+    # v5 schema: positions.<id>; v4 and older: top-level fragment/sleep
+    if ($json.positions -and $json.positions.fragment) {
+        $storedFrag = $json.positions.fragment
+        $storedSleep = $json.positions.sleep
+    } elseif ($json.fragment) {
+        $storedFrag = $json.fragment
+        $storedSleep = $json.sleep
+    }
 }
-Check "drag position persisted to widget_pos.json" $persisted ("json=" + $(if ($json) { $json.fragment -join "," } else { "missing" }))
+$persisted = $false
+if ($storedFrag) {
+    $persisted = (([Math]::Abs([int]$storedFrag[0] - $afterFrag.left) -le 4) -and ([Math]::Abs([int]$storedFrag[1] - $afterFrag.top) -le 4))
+}
+Check "drag position persisted to widget_pos.json" $persisted ("json=" + $(if ($storedFrag) { $storedFrag -join "," } else { "missing" }))
 
 # ---- 5. Win+D test ----------------------------------------------------------
 # Normalize to "apps shown" first (Win+D is a toggle; unknown prior state would

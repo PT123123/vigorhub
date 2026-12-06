@@ -29,6 +29,8 @@ pub mod ui;
 pub mod widget;
 pub mod widget_host;
 pub mod widget_layout;
+#[cfg(target_os = "windows")]
+pub(crate) mod widget_skins;
 
 /// 主窗口标题：带编译期版本号（用户可在标题栏直接看到当前版本）。
 /// 小组件进程「点标题唤醒主窗」和暗色标题栏都按这个标题找窗口。

@@ -352,6 +352,7 @@ just run                # 构建并运行
 just test               # 运行数据层单元测试
 just test-widgets       # 桌面组件验收（需先 just run；真实鼠标拖动 / 持久化 / 真 Win+D）
 just reset-widget-pos   # 把两张卡恢复默认位置（1203,383 / 1880,70）
+just perf               # 桌面组件性能采样（空闲 CPU / 内存 / GPU），口径见 docs/PERFORMANCE.md
 just clean              # 清理 target/
 just icon               # 重新生成应用图标（app.ico / tray.rgba / icon-256.png）
 just release            # 优化构建 → target/release/vigorhub.exe
@@ -584,8 +585,13 @@ src/
 ├── store.rs           # 本地 JSON 持久化
 ├── sync.rs            # WiFi ADB 补充同步编排
 ├── proc.rs            # 子进程启动规矩（Windows 下 CREATE_NO_WINDOW，不弹控制台窗口）
+├── widget.rs          # 桌面组件引擎：独立进程、N 窗口、GPU 渲染、拖动、持久化、owned window
+├── widget_skins.rs    # 皮肤注册表：尺寸/默认位置/标题点击区/绘制（新增组件只改这里）
+├── widget_layout.rs   # 组件数据层：AppModel → WidgetSnapshot（纯函数、可单测）
+├── widget_host.rs     # 主程序侧：拉起 / 回收 / 残留清理 vigorhub-widget.exe
 ├── bin/
-│   └── make_icon.rs   # 构建期工具：生成 app.ico / tray.rgba / icon-256.png（Rust 实现）
+│   ├── make_icon.rs   # 构建期工具：生成 app.ico / tray.rgba / icon-256.png（Rust 实现）
+│   └── widget_main.rs # vigorhub-widget.exe 入口（小组件独立进程）
 └── ui/
     ├── app.rs         # 主界面（分组侧栏 / 顶栏状态与开关 / 八个页面 / 图表入口）
     ├── components.rs  # 设计系统：卡片 / 标题 / 胶囊 / 开关 / 分段控件 / 表格 / 空状态
@@ -600,6 +606,8 @@ tools/
 ├── verify_icon.ps1     # 解析 PE 资源目录，核验 exe 内嵌图标（PowerShell）
 ├── test_widgets.ps1    # 桌面组件验收：双进程/几何/命中/真实拖动/持久化/真 Win+D（纯 ASCII）
 ├── probe_wind_latency.ps1 # Win+D 过渡期卡片的可见性/命中时间线（排查消失闪烁）
+├── measure_widget_perf.ps1 # 采样主/组件进程的空闲 CPU、内存、线程/句柄与 GPU 引擎占用
+├── measure_widget_startup.ps1 # 启动延迟：exe 启动 → 两块卡片可见（ms）
 └── restore_widget_pos.ps1 # 把两张卡恢复默认位置（测试挪乱后用）
 build.rs                 # 构建期把 app.ico 与版本号写进 exe 资源
 justfile                 # 任务运行器：build/run/clean/test/test-widgets/icon/release/bump-version/deploy/run-workshop/verify-icon
@@ -607,14 +615,17 @@ justfile                 # 任务运行器：build/run/clean/test/test-widgets/i
 > **整条构建与发布链路不依赖 Python**：图标生成是 Rust（`src/bin/make_icon.rs`），
 > 部署与核验脚本是 PowerShell（Windows 自带）。机器上没装 Python 也能完整发布。
 
-运行 `cargo test` 当前有 121 个单元测试，覆盖数据解析、去重合并、睡眠小时/跨天时刻格式化、
+运行 `cargo test` 当前有 131 个单元测试，覆盖数据解析、去重合并、睡眠小时/跨天时刻格式化、
 端口顺延、自动同步限频、默认自启决策、推送来源归属、组播宣告筛选（`aw` / `phone` 收、
 `desktop` 与自身指纹丢）、跨仓库指纹命名空间、真 socket 拉取 AW 快照、
 AW 事件分页翻页（闭区间 `end`、同毫秒并列按 id 去重、页数上限告警不静默）、
-图表组件与按自然日聚合逻辑、图标绘制与 PNG / DIB / ICO 编码。
+图表组件与按自然日聚合逻辑、图标绘制与 PNG / DIB / ICO 编码、小组件皮肤视图
+（热力分级 / 分期条宽 / 近 3 晚 / 时间口径）与按皮肤 id 的位置存档迁移。
 另有 1 条 `#[ignore]` 真机门：设 `AW_PROBE_BASE=http://127.0.0.1:35600` 后
 `cargo test --offline real_device -- --ignored --nocapture`，只读不写。
-真机验证的一手数字与复现命令在 [docs/VERIFICATION.md](docs/VERIFICATION.md)。
+真机验证的一手数字与复现命令在 [docs/VERIFICATION.md](docs/VERIFICATION.md)；
+桌面组件的空闲 CPU / 内存 / GPU 与 Win+D 行为基线见
+[docs/PERFORMANCE.md](docs/PERFORMANCE.md)。
 
 ---
 

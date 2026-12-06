@@ -49,6 +49,15 @@ test-widgets:
 reset-widget-pos:
     powershell -NoProfile -ExecutionPolicy Bypass -File tools/restore_widget_pos.ps1
 
+# 桌面组件性能采样（需先 just run）：空闲 CPU / 内存 / 线程 / 句柄 / GPU 引擎占用。
+# 基线数字与口径见 docs/PERFORMANCE.md。
+perf:
+    powershell -NoProfile -ExecutionPolicy Bypass -File tools/measure_widget_perf.ps1
+
+# 启动延迟采样（先关闭全部实例）：exe 启动 → 两块卡片可见的毫秒数。
+perf-startup:
+    powershell -NoProfile -ExecutionPolicy Bypass -File tools/measure_widget_startup.ps1 -Exe "target\release\vigorhub.exe"
+
 # 先刷新图标：exe 里的图标是构建期静态资源，改了绘制代码却用旧 ico 会永远显示旧图案。
 # 发布构建（优化，产物在 target/release）。
 release: icon
