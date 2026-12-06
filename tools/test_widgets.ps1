@@ -33,12 +33,27 @@ public class WT {
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
     [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT p);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int dx, int dy, uint data, IntPtr extra);
     [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, IntPtr extra);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+    // Main VigorHub window (GPUI/Zed::Window, title starts with "VigorHub").
+    // Used to detect the current Win+D toggle state (visible = apps shown).
+    public static IntPtr FindVigorMain(uint pid) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((h, l) => {
+            uint p = 0; GetWindowThreadProcessId(h, out p);
+            if (p != pid) return true;
+            var t = new StringBuilder(256); GetWindowText(h, t, 256);
+            if (t.ToString().StartsWith("VigorHub")) { found = h; return false; }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
     // Must use the SAME DPI coordinate space as vigorhub-widget.exe (its
     // manifest declares PerMonitorV2). An unaware reader gets DWM-virtualized
     // rects and no longer matches the widget's persisted physical positions
@@ -199,9 +214,62 @@ if ($json -and $json.fragment) {
 Check "drag position persisted to widget_pos.json" $persisted ("json=" + $(if ($json) { $json.fragment -join "," } else { "missing" }))
 
 # ---- 5. Win+D test ----------------------------------------------------------
+# Normalize to "apps shown" first (Win+D is a toggle; unknown prior state would
+# turn the next press into an undo and make the latency check meaningless).
+# Detect state via the main VigorHub window: Win+D minimizes it (IsIconic=true,
+# rect -32000,-32000) while IsWindowVisible still returns true, so visibility
+# is NOT usable here.
+$mainProc = Get-Process vigorhub -ErrorAction SilentlyContinue | Select-Object -First 1
+$mainHwnd = [IntPtr]::Zero
+if ($mainProc) { $mainHwnd = [WT]::FindVigorMain($mainProc.Id) }
+$normalized = $false
+if ($mainHwnd -ne [IntPtr]::Zero) {
+    if ([WT]::IsIconic($mainHwnd)) {
+        # desktop currently shown -> undo it first
+        [WT]::WinD(); $pressedWinD++
+        $deadline = (Get-Date).AddSeconds(6)
+        while (((Get-Date) -lt $deadline) -and ([WT]::IsIconic($mainHwnd))) { Start-Sleep -Milliseconds 100 }
+        Start-Sleep -Milliseconds 900
+    }
+    $normalized = -not [WT]::IsIconic($mainHwnd)
+}
+[Console]::WriteLine("INFO  pre-Win+D state: normalized=" + $normalized + " mainIconic=" + $(if ($normalized) { [WT]::IsIconic($mainHwnd) } else { "?" }))
+
 $p1f = [WT]::Rect($frag.H); $p1s = [WT]::Rect($sleep.H)
-[WT]::WinD(); $pressedWinD++
-Start-Sleep -Milliseconds 1800
+$cx = $p1f.left + ($p1f.right - $p1f.left) / 2
+$cy = $p1f.top + ($p1f.bottom - $p1f.top) / 2
+
+# Latency regression (the old bug): after "show desktop" the shell raises
+# Progman/DefView above the cards for ~0.5-1s, then a timer puts them back.
+# Sampling every 20ms for 1.2s: NO sample may see a desktop-layer class at the
+# card center -> the card stays above the desktop layer throughout the
+# transition (owned-window anchor), i.e. no visible disappear/reappear.
+# Synthetic Win+D can occasionally be swallowed; retry once so a lost keystroke
+# does not fail the run (any successful "show" must still satisfy shell=0).
+$shellClasses = @("SHELLDLL_DefView", "Progman", "WorkerW")
+$shellSamples = 0
+$lastHit = ""
+$attempts = 0
+for ($attempt = 1; $attempt -le 2; $attempt++) {
+    $attempts = $attempt
+    [WT]::WinD(); $pressedWinD++
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($sw.ElapsedMilliseconds -lt 1200) {
+        $lastHit = [WT]::ClassAt($cx, $cy)
+        if ($shellClasses -contains $lastHit) { $shellSamples++ }
+        Start-Sleep -Milliseconds 20
+    }
+    if ($lastHit -eq "vigorhub_widget2") { break }
+    Start-Sleep -Milliseconds 900   # let the toggle settle before retrying
+}
+Check "desktop layer never covers card during Win+D" ($shellSamples -eq 0) ("shellSamples=" + $shellSamples)
+if ($normalized) {
+    Check "card hit-testable after Win+D transition" ($lastHit -eq "vigorhub_widget2") ("hit=" + $lastHit + " attempts=" + $attempts)
+} else {
+    [Console]::WriteLine("SKIP  card hit-testable (main window not found for state normalization)")
+}
+
+Start-Sleep -Milliseconds 700
 $p2f = [WT]::Rect($frag.H); $p2s = [WT]::Rect($sleep.H)
 $sameShow = (($p2f.left -eq $p1f.left) -and ($p2f.top -eq $p1f.top) -and ($p2s.left -eq $p1s.left) -and ($p2s.top -eq $p1s.top))
 Check "Win+D keeps cards in place (no off-screen jump)" $sameShow ("before=" + $p1f.left + "," + $p1f.top + " after=" + $p2f.left + "," + $p2f.top)

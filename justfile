@@ -41,7 +41,7 @@ test:
 
 # 桌面小组件验收（需先 just run 让两个进程跑起来）：
 # 双进程 / 卡片几何 / 点按命中 / 真实鼠标拖动 +100,+50 / 位置持久化 /
-# 真实 Win+D 热键前后位置不变 / 结束时恢复原位置。全部 PASS 退出码为 0。
+# 真实 Win+D 位置不变 + 过渡期桌面层从不盖住卡片（无消失闪烁）/ 恢复原位置。
 test-widgets:
     powershell -NoProfile -ExecutionPolicy Bypass -File tools/test_widgets.ps1
 

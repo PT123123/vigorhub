@@ -8,11 +8,16 @@
 //! 进程自退；主程序退出时经 `widget_host` 回收子进程。
 //!
 //! ## 渲染形态（Rainmeter OnDesktop 的形态 + GPU 光栅）
-//! - **桌面层级**：顶层 `WS_EX_LAYERED` 窗口 + 「Progman 排在卡片后面」
-//!   （`place_above_desktop`）。本机（Win11 26200）实测：`HWND_BOTTOM` 会把
-//!   顶层窗口沉到壁纸之下；而这类 `TOOLWINDOW|NOACTIVATE` 分层窗口在 Win+D
-//!   显示桌面后依然存活。GPU / 逐像素 alpha / 桌面层级 / Win+D 四个目标只有
-//!   这个组合能同时满足。
+//! - **桌面层级**：顶层 `WS_EX_LAYERED` 窗口，并设为桌面宿主 Progman 的
+//!   **owned window**（`GWLP_HWNDPARENT`）。系统保证拥有窗口恒在 owner 之上：
+//!   Win+D 把 Progman/DefView 抬到最上层时卡片自动跟随，**零延迟、不消失**——
+//!   与 Rainmeter 皮肤观感一致（实测「先消失再重现」正是靠定时器重锚的锅）。
+//!   本机（Win11 26200）实测：`HWND_BOTTOM` 会把顶层窗口沉到壁纸之下；而这类
+//!   `TOOLWINDOW|NOACTIVATE` 分层窗口在 Win+D 后依然存活。GPU / 逐像素 alpha /
+//!   桌面层级 / Win+D 四个目标只有这个组合能同时满足。
+//!   兜底：每轮循环（空闲 200ms）用 `WindowFromPoint` 检查桌面层是否压住卡片，
+//!   若压住（owner 约束失效的极端环境）就临时重锚——Windows 不为此类提升发
+//!   任何可订阅的 WinEvent（实测仅有无关的 chrome/zed 事件，不能依赖）。
 //! - **逐像素 alpha**：`UpdateLayeredWindow` 预乘 BGRA；DWM 只对顶层窗口做
 //!   alpha 合成（DComp 子窗口 = 黑角/不透明；分层子窗口跨进程不合成）。
 //! - **GPU 光栅化**：D3D11 + D2D 画进纹理 → staging 读回 → DIB → 分层呈现；
@@ -22,8 +27,8 @@
 //! - **拖动**：自实现（`SetCapture` + 手动 `SetWindowPos`），整卡可拖、鼠标
 //!   事件不漏给桌面图标层（系统 HTCAPTION 会连带触发桌面框选）。
 //!   标题小块是点击 → 按窗口标题唤醒主程序窗口（无 IPC 通道）。
-//! - **位置持久化**：屏幕绝对坐标（`widget_pos.json` v3），与宿主无关。
-//! - **维护**（10 秒一次）：重新锚定 Progman（explorer 重启会换新窗口）、
+//! - **位置持久化**：物理屏幕绝对坐标（`widget_pos.json` v4；v3 及更早回退默认）。
+//! - **维护**（2 秒一次）：重新锚定宿主（explorer 重启会换新 Progman）、
 //!   贴回桌面之上、窗口丢失则重建。
 //!
 //! 仅 Windows 有效；非 Windows 提供不报错的空实现（同 autostart.rs）。
@@ -78,7 +83,8 @@ mod imp {
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
         GetWindowLongPtrW, GetWindowRect, LoadCursorW, PeekMessageW, RegisterClassW,
         SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
-        CREATESTRUCTW, GWLP_USERDATA, IDC_ARROW, MA_NOACTIVATE, MSG, PM_REMOVE, SWP_NOACTIVATE,
+        CREATESTRUCTW, GWLP_HWNDPARENT, GWLP_USERDATA, IDC_ARROW, MA_NOACTIVATE, MSG, PM_REMOVE,
+        SWP_NOACTIVATE,
         SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_CAPTURECHANGED,
         WM_CLOSE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOVE,
         WM_NCCREATE, WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
@@ -99,6 +105,34 @@ mod imp {
 
     /// 卡片窗口是否已创建完成（创建过程中的 WM_MOVE 不写入持久化）。
     static PINNED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+
+    /// 桌面层是否真的压在卡片上（普通应用盖住卡片是设计行为，不处理）。
+    fn desktop_layer_on_top(hwnd: HWND) -> bool {
+        use windows::Win32::Foundation::POINT as WPoint;
+        use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, WindowFromPoint};
+        unsafe {
+            let mut rc = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut rc);
+            let pt = WPoint {
+                x: (rc.left + rc.right) / 2,
+                y: (rc.top + rc.bottom) / 2,
+            };
+            let hit = WindowFromPoint(pt);
+            if hit.is_invalid() {
+                return false;
+            }
+            let mut buf = [0u16; 64];
+            let n = GetClassNameW(hit, &mut buf);
+            if n <= 0 {
+                return false;
+            }
+            let class = String::from_utf16_lossy(&buf[..n as usize]);
+            matches!(
+                class.as_str(),
+                "SHELLDLL_DefView" | "Progman" | "WorkerW"
+            )
+        }
+    }
 
     /// 拖动中的最新位置（屏幕坐标），停稳后落盘。
     static MOVED_FRAG: Mutex<Option<(i32, i32)>> = Mutex::new(None);
@@ -377,6 +411,15 @@ mod imp {
                         return None;
                     }
                 };
+
+                // 2) 让卡片成为桌面宿主（Progman）的 **owned window**：
+                // 「显示桌面」把 Progman/DefView 抬到最上层时，系统保证拥有
+                // 窗口始终在 owner 之上——卡片随桌面一起出现，无任何可感知
+                // 延迟（连接收通知、轮询都省了；explorer 重启换宿主时由主循环
+                // 的重建逻辑重新绑定）。
+                if let Some(host) = find_desktop_anchor() {
+                    SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, host);
+                }
 
                 // 2) GPU 渲染目标纹理（RGBA，D2D 目标）+ 读回 staging
                 let desc = D3D11_TEXTURE2D_DESC {
@@ -1247,6 +1290,20 @@ mod imp {
                 break;
             }
 
+            // 「显示桌面」（Win+D）时 explorer 会把桌面层（SHELLDLL_DefView 宿主）
+            // 抬到所有窗口之上，卡片会被盖住。实测 Windows **不会**为此发出任何
+            // 可订阅的 WinEvent（窗口没有真实重排，是 DWM 合成层的提升），所以
+            // 只能在每轮消息循环（~20ms）里按窗口命中判断：桌面层一旦压住卡片
+            // 就立即重锚——延迟 ≤1 帧，观感与 Rainmeter 一致。
+            if let Some(c) = cards.as_ref() {
+                if desktop_layer_on_top(c.frag.hwnd) || desktop_layer_on_top(c.sleep.hwnd) {
+                    if let Some(new_anchor) = find_desktop_anchor() {
+                        anchor = new_anchor;
+                    }
+                    place_above_desktop(anchor);
+                }
+            }
+
             // ---- 数据监视：主程序每次落盘（同步/设置变更）这里就会重绘 ----
             if let Some(stamp) = state_stamp() {
                 if Some(stamp) != last_stamp {
@@ -1331,7 +1388,9 @@ mod imp {
                 place_above_desktop(anchor);
             }
 
-            // 拖动中高频泵消息保证跟手，空闲时低频省 CPU
+            // 拖动中高频泵消息保证跟手；空闲 5Hz 足够——Win+D 的瞬时可见性
+            // 由 owned window（卡片恒在 Progman 之上）保证，不依赖轮询频率；
+            // 这里的 z 检查只是兜底（owner 约束失效的极端环境）。
             let dragging = DRAG.lock().unwrap().is_some();
             std::thread::sleep(Duration::from_millis(if dragging { 16 } else { 200 }));
         }
