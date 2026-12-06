@@ -1,0 +1,12 @@
+# Cargo 构建配置：编译速度优化（项目小，但 gpui 依赖树大，链接曾经动辄数分钟）。
+#
+# 1) 链接器换 rust-lld：工具链自带（rustup 的 lib/rustlib/<host>/bin/rust-lld.exe），
+#    不需要安装 LLVM；对 MSVC 目标 rustc 会自动套用 lld-link 味道。
+#    debug 链接从「生成 259MB PDB + link.exe 数分钟」降到秒级。
+# 2) 减少调试信息的开销在 Cargo.toml 的 [profile.dev] 里做（debug = "line-tables-only"）。
+#
+# 如果某台机器上 rust-lld 出问题，删掉下面的 linker 行即可回退默认 link.exe，
+# 只是链接变慢，不影响正确性。
+
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"

@@ -220,6 +220,25 @@ impl RootView {
         });
     }
 
+    /// 切换桌面小组件（今日碎片 / 昨晚睡眠卡片）的显隐：落盘设置，
+    /// 由 widget_host 拉起 / 回收独立的小组件进程（vigorhub-widget.exe）。
+    fn toggle_widgets(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let new_state = {
+            let m = self.model.read(cx);
+            !m.widgets_enabled
+        };
+        self.model.update(cx, |m, cx| {
+            m.widgets_enabled = new_state;
+            m.log(
+                "info",
+                format!("桌面组件已{}", if new_state { "显示" } else { "隐藏" }),
+            );
+            let _ = store::save(m);
+            cx.notify();
+        });
+        crate::widget_host::set_enabled(new_state);
+    }
+
     /// 一次性放行局域网端口：之后换版本不再触发 Windows 防火墙询问。
     fn allow_firewall(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         let result = crate::firewall::request_elevated();
@@ -1829,6 +1848,11 @@ impl RootView {
             "每 {} 天推送一次 · 同时发到这台电脑和手机",
             m.report_interval_days.clamp(1, 30)
         );
+        let widgets_desc = if m.widgets_enabled {
+            "桌面上显示「今日碎片 / 昨晚睡眠」卡片 · 拖标题移动 · 点标题打开主窗口".to_string()
+        } else {
+            "已隐藏 · 数据仍在后台同步，重新打开立即可见".to_string()
+        };
         let fw_ready = crate::firewall::rules_ready();
         let fw_desc = if fw_ready {
             "已放行 TCP 18765-18780 / UDP 53317 · 换版本不再询问".to_string()
@@ -1861,6 +1885,14 @@ impl RootView {
                 auto_sync,
                 "settings-auto-sync",
                 cx.listener(Self::toggle_auto_sync),
+            ))
+            .child(self.setting_row(
+                "icons/overview.svg",
+                "桌面小组件",
+                widgets_desc,
+                m.widgets_enabled,
+                "settings-widgets",
+                cx.listener(Self::toggle_widgets),
             ))
             .child(self.setting_row(
                 "icons/lan.svg",

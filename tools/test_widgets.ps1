@@ -1,0 +1,230 @@
+# VigorHub desktop widgets - acceptance test script.
+#
+# Verifies, against a RUNNING vigorhub (dev or deployed):
+#   1. two processes exist (vigorhub.exe + vigorhub-widget.exe)
+#   2. two widget windows exist, correct sizes, visible
+#   3. cards can be moved to a bare desktop area (no Rainmeter/topmost clutter)
+#   4. real mouse drag moves the card by the expected delta and persists position
+#   5. real Win+D hotkey (keybd_event) leaves card position unchanged & visible,
+#      and the undo (second Win+D) also keeps it unchanged
+#   6. cards are restored to their original positions at the end
+#
+# Usage:
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tools/test_widgets.ps1
+#   (or: just test-widgets)
+#
+# Exit code 0 = all checks passed, 1 = failures (details printed).
+# ASCII only - PowerShell 5.1 misreads UTF-8 without BOM in some locales.
+
+$ErrorActionPreference = "Stop"
+
+Add-Type @"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public class WT {
+    public delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
+    [StructLayout(LayoutKind.Sequential)] public struct POINT { public int x, y; }
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int left, top, right, bottom; }
+
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr lParam);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT p);
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int dx, int dy, uint data, IntPtr extra);
+    [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, IntPtr extra);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    // Must use the SAME DPI coordinate space as vigorhub-widget.exe (its
+    // manifest declares PerMonitorV2). An unaware reader gets DWM-virtualized
+    // rects and no longer matches the widget's persisted physical positions
+    // (observed: -2500,650 read back as -1800,1300).
+    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+
+    public static List<IntPtr> Widgets() {
+        var list = new List<IntPtr>();
+        EnumWindows((h, l) => {
+            var sb = new StringBuilder(64);
+            GetClassName(h, sb, 64);
+            if (sb.ToString() == "vigorhub_widget2") list.Add(h);
+            return true;
+        }, IntPtr.Zero);
+        return list;
+    }
+    public static string ClassOf(IntPtr h) {
+        var sb = new StringBuilder(64);
+        GetClassName(h, sb, 64);
+        return sb.ToString();
+    }
+    public static string ClassAt(int x, int y) {
+        POINT p; p.x = x; p.y = y;
+        return ClassOf(WindowFromPoint(p));
+    }
+    public static RECT Rect(IntPtr h) { RECT r; GetWindowRect(h, out r); return r; }
+    public static void Move(IntPtr h, int x, int y) {
+        SetWindowPos(h, IntPtr.Zero, x, y, 0, 0, 0x15); // NOSIZE|NOZORDER|NOACTIVATE
+    }
+    public static void WinD() {
+        keybd_event(0x5B, 0, 0, IntPtr.Zero); // LWIN down
+        System.Threading.Thread.Sleep(60);
+        keybd_event(0x44, 0, 0, IntPtr.Zero); // D down
+        System.Threading.Thread.Sleep(60);
+        keybd_event(0x44, 0, 2, IntPtr.Zero); // D up
+        keybd_event(0x5B, 0, 2, IntPtr.Zero); // LWIN up
+    }
+    public static void Drag(int fromX, int fromY, int toX, int toY) {
+        SetCursorPos(fromX, fromY);
+        System.Threading.Thread.Sleep(350);
+        mouse_event(0x0002, 0, 0, 0, IntPtr.Zero); // left down
+        System.Threading.Thread.Sleep(200);
+        int steps = 4;
+        for (int i = 1; i <= steps; i++) {
+            SetCursorPos(fromX + (toX - fromX) * i / steps, fromY + (toY - fromY) * i / steps);
+            System.Threading.Thread.Sleep(80);
+        }
+        System.Threading.Thread.Sleep(100);
+        mouse_event(0x0004, 0, 0, 0, IntPtr.Zero); // left up
+    }
+}
+"@
+
+$script:failures = 0
+function Check($name, $cond, $detail) {
+    $extra = ""
+    if ($detail) { $extra = "  [" + $detail + "]" }
+    if ($cond) {
+        [Console]::WriteLine("PASS  " + $name + $extra)
+    } else {
+        [Console]::WriteLine("FAIL  " + $name + $extra)
+        $script:failures++
+    }
+}
+
+# ---- 0. same DPI coordinate space as the widget process (PMv2) -------------
+$dpiOk = [WT]::SetProcessDpiAwarenessContext([IntPtr](-4))
+Write-Output ("dpi-aware(PMv2): " + $dpiOk)
+
+# ---- 1. processes -----------------------------------------------------------
+$main = Get-Process vigorhub -ErrorAction SilentlyContinue | Select-Object -First 1
+$wid = Get-Process vigorhub-widget -ErrorAction SilentlyContinue | Select-Object -First 1
+Check "main process running" ($null -ne $main) ("pid=" + $(if ($main) { $main.Id } else { "-" }))
+Check "widget process running (split)" ($null -ne $wid) ("pid=" + $(if ($wid) { $wid.Id } else { "-" }))
+if (-not $main -or -not $wid) {
+    Write-Output "ABORT: start vigorhub first (just run) and re-run this script."
+    exit 1
+}
+
+# ---- 2. windows -------------------------------------------------------------
+$ws = [WT]::Widgets()
+Check "exactly 2 widget windows" ($ws.Count -eq 2) ("count=" + $ws.Count)
+if ($ws.Count -ne 2) { Write-Output "ABORT: widget windows missing."; exit 1 }
+
+$rects = @()
+foreach ($h in $ws) {
+    $r = [WT]::Rect($h)
+    $rects += @{ H = $h; L = $r.left; T = $r.top; W = ($r.right - $r.left); HH = ($r.bottom - $r.top); Vis = [WT]::IsWindowVisible($h) }
+}
+$rects = $rects | Sort-Object { $_.W }
+$frag = $rects[0]   # 220 wide
+$sleep = $rects[1]  # 360 wide
+Check "fragment card 220x212" (($frag.W -eq 220) -and ($frag.HH -eq 212)) ("got " + $frag.W + "x" + $frag.HH)
+Check "sleep card 360x280" (($sleep.W -eq 360) -and ($sleep.HH -eq 280)) ("got " + $sleep.W + "x" + $sleep.HH)
+Check "both windows visible" ($frag.Vis -and $sleep.Vis) ("frag=" + $frag.Vis + " sleep=" + $sleep.Vis)
+
+# ---- 3. pick a bare desktop spot for reliable input tests -------------------
+# All candidates live on the PRIMARY monitor (96 DPI, no scaling), so window
+# size and drag-delta assertions hold directly in physical pixels; the y cap
+# keeps the sleep card (spot+340) on screen.
+$spot = $null
+$candidates = @(@(300, 700), @(600, 700), @(1000, 700), @(1600, 700), @(2100, 300))
+$pressedWinD = 0
+foreach ($c in $candidates) {
+    $cls = [WT]::ClassAt($c[0] + 10, $c[1] + 10)
+    if ($cls -notin @("Progman", "WorkerW", "SHELLDLL_DefView")) {
+        [WT]::WinD(); $pressedWinD++
+        Start-Sleep -Milliseconds 1600
+        $cls = [WT]::ClassAt($c[0] + 10, $c[1] + 10)
+    }
+    if ($cls -in @("Progman", "WorkerW", "SHELLDLL_DefView")) {
+        $spot = $c
+        break
+    }
+}
+Check "bare desktop spot found" ($null -ne $spot) ("spot=" + ($spot -join ","))
+if (-not $spot) { Write-Output "ABORT: no bare desktop area (close Rainmeter skins or other apps)."; exit 1 }
+
+# keep the original positions so we can restore later
+$origFrag = @($frag.L, $frag.T)
+$origSleep = @($sleep.L, $sleep.T)
+
+$testFragX = $spot[0]; $testFragY = $spot[1]
+$testSleepX = $spot[0]; $testSleepY = $spot[1] + 340
+[WT]::Move($frag.H, $testFragX, $testFragY)
+[WT]::Move($sleep.H, $testSleepX, $testSleepY)
+# z-maintenance in the widget runs every 2s; poll briefly instead of racing it
+# (right after Win+D the shell may temporarily raise DefView above the cards).
+$clsAtTitle = ""
+for ($i = 0; $i -lt 10; $i++) {
+    Start-Sleep -Milliseconds 400
+    $clsAtTitle = [WT]::ClassAt($testFragX + 14, $testFragY + 12)
+    if ($clsAtTitle -eq "vigorhub_widget2") { break }
+}
+Check "card area is clickable (nothing on top)" ($clsAtTitle -eq "vigorhub_widget2") ("top=" + $clsAtTitle)
+if ($clsAtTitle -ne "vigorhub_widget2") {
+    Write-Output "ABORT: card covered by another window - drag test cannot run."
+    exit 1
+}
+
+# ---- 4. drag test -----------------------------------------------------------
+$posJson = Join-Path $env:LOCALAPPDATA "vigorhub\widget_pos.json"
+$beforeFrag = [WT]::Rect($frag.H)
+[WT]::Drag($testFragX + 14, $testFragY + 12, $testFragX + 114, $testFragY + 62)
+Start-Sleep -Milliseconds 2200   # drag settle + 700ms persistence debounce
+
+$afterFrag = [WT]::Rect($frag.H)
+$dl = ($afterFrag.left - $beforeFrag.left)
+$dt = ($afterFrag.top - $beforeFrag.top)
+Check "drag moves card by +100,+50" (([Math]::Abs($dl - 100) -le 4) -and ([Math]::Abs($dt - 50) -le 4)) ("delta=" + $dl + "," + $dt)
+
+$json = $null
+if (Test-Path $posJson) { $json = Get-Content $posJson -Raw | ConvertFrom-Json }
+$persisted = $false
+if ($json -and $json.fragment) {
+    $persisted = (([Math]::Abs([int]$json.fragment[0] - $afterFrag.left) -le 4) -and ([Math]::Abs([int]$json.fragment[1] - $afterFrag.top) -le 4))
+}
+Check "drag position persisted to widget_pos.json" $persisted ("json=" + $(if ($json) { $json.fragment -join "," } else { "missing" }))
+
+# ---- 5. Win+D test ----------------------------------------------------------
+$p1f = [WT]::Rect($frag.H); $p1s = [WT]::Rect($sleep.H)
+[WT]::WinD(); $pressedWinD++
+Start-Sleep -Milliseconds 1800
+$p2f = [WT]::Rect($frag.H); $p2s = [WT]::Rect($sleep.H)
+$sameShow = (($p2f.left -eq $p1f.left) -and ($p2f.top -eq $p1f.top) -and ($p2s.left -eq $p1s.left) -and ($p2s.top -eq $p1s.top))
+Check "Win+D keeps cards in place (no off-screen jump)" $sameShow ("before=" + $p1f.left + "," + $p1f.top + " after=" + $p2f.left + "," + $p2f.top)
+Check "cards visible after Win+D" (([WT]::IsWindowVisible($frag.H)) -and ([WT]::IsWindowVisible($sleep.H))) ""
+
+[WT]::WinD(); $pressedWinD++
+Start-Sleep -Milliseconds 1800
+$p3f = [WT]::Rect($frag.H)
+Check "Win+D undo also keeps position" (($p3f.left -eq $p1f.left) -and ($p3f.top -eq $p1f.top)) ("pos=" + $p3f.left + "," + $p3f.top)
+
+# ---- 6. restore -------------------------------------------------------------
+[WT]::Move($frag.H, $origFrag[0], $origFrag[1])
+[WT]::Move($sleep.H, $origSleep[0], $origSleep[1])
+Start-Sleep -Milliseconds 1500
+$restored = ([WT]::Rect($frag.H).left -eq $origFrag[0]) -and ([WT]::Rect($sleep.H).left -eq $origSleep[0])
+Check "cards restored to original positions" $restored ("frag=" + $origFrag[0] + "," + $origFrag[1] + " sleep=" + $origSleep[0] + "," + $origSleep[1])
+
+# ---- summary ----------------------------------------------------------------
+Write-Output ""
+if ($script:failures -eq 0) {
+    [Console]::WriteLine("ALL CHECKS PASSED")
+    exit 0
+} else {
+    [Console]::WriteLine("FAILURES: " + $script:failures)
+    exit 1
+}

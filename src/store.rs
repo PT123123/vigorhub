@@ -33,6 +33,8 @@ pub fn state_path() -> PathBuf {
 pub fn save(model: &AppModel) -> Result<()> {
     let json = to_string_pretty(model)?;
     std::fs::write(state_path(), json)?;
+    // 桌面小组件是独立进程（vigorhub-widget.exe）：它自己监视 state.json 的
+    // mtime/大小并重绘——落盘即通知，不需要主程序把快照再推一遍。
     Ok(())
 }
 

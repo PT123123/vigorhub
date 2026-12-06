@@ -293,6 +293,10 @@ pub struct AppModel {
     /// 后台自动同步：手机组播上线后自动定期拉取快照，无需人工点按钮。默认开。
     #[serde(default = "default_true")]
     pub auto_sync: bool,
+    /// 桌面小组件（今日碎片 / 昨晚睡眠）是否显示。默认开；
+    /// 数据照常随每次落盘刷新，这里只控制显隐。
+    #[serde(default = "default_true")]
+    pub widgets_enabled: bool,
     // ---- 局域网同步（LAN，参考 LocalSend 发现 + Quire 伴随服务器）----
     #[serde(default)]
     pub lan_enabled: bool,       // 桌面 HTTP 服务是否运行中
@@ -361,6 +365,7 @@ impl AppModel {
             auto_start: false,
             autostart_configured: false,
             auto_sync: true,
+            widgets_enabled: true,
             lan_enabled: false,
             lan_port: crate::lan::DEFAULT_HTTP_PORT,
             peers: Vec::new(),

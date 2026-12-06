@@ -25,9 +25,11 @@ icon:
 build:
     cargo build
 
-# 运行应用
+# 运行应用。桌面小组件是独立进程（vigorhub-widget.exe），主程序启动时
+# 会在同目录找它并拉起——先确保两个 bin 都构建过（cargo run 默认只构建主程序）。
 run:
-    cargo run
+    cargo build
+    cargo run --bin vigorhub
 
 # 清理构建产物（target/）
 clean:
@@ -36,6 +38,16 @@ clean:
 # 运行单元测试
 test:
     cargo test
+
+# 桌面小组件验收（需先 just run 让两个进程跑起来）：
+# 双进程 / 卡片几何 / 点按命中 / 真实鼠标拖动 +100,+50 / 位置持久化 /
+# 真实 Win+D 热键前后位置不变 / 结束时恢复原位置。全部 PASS 退出码为 0。
+test-widgets:
+    powershell -NoProfile -ExecutionPolicy Bypass -File tools/test_widgets.ps1
+
+# 把两张卡恢复默认位置（1203,383 / 1880,70），测试把位置挪乱后用。
+reset-widget-pos:
+    powershell -NoProfile -ExecutionPolicy Bypass -File tools/restore_widget_pos.ps1
 
 # 先刷新图标：exe 里的图标是构建期静态资源，改了绘制代码却用旧 ico 会永远显示旧图案。
 # 发布构建（优化，产物在 target/release）。

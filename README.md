@@ -16,8 +16,9 @@
 - 😴 睡眠统一用**小时**显示，并写清「哪天几点 → 哪天几点」的起止时刻
 - ❤️ 心率样本 / 测量与按小时平均
 - 📊 多视图图表仪表盘：总览 / 趋势 / 分布 / 日历 / 明细，配合 7 / 14 / 30 天 / 全部 范围切换
+- 🖥️ **桌面小组件（独立进程）**：半透明玻璃质感的「今日碎片」（近 8 周活跃热力点阵）与「昨晚睡眠」（分期条 + 近 3 晚）常驻桌面，由独立进程 `vigorhub-widget.exe` 以 GPU（D3D11 + D2D + DirectWrite）渲染、不占主程序资源；主程序只负责拉起/回收，数据经 `state.json` 单向传递（落盘即刷新）。拖整卡移动、点标题唤醒主窗口、圆角外点击穿透；桌面层级紧贴壁纸之上（Win+D 显示桌面后仍在），设置页 / 托盘可开关
 - 📮 **状态报告推送（默认每 5 天一次）**：把最近 N 天的睡眠 / 运动 / 心率 / 屏幕使用汇总成一份报告，**电脑弹系统通知 + 手机弹本地通知**，手机不在线会每小时重投直到送达
-- ⚙️ **「设置」页集中开关**：自动同步 / 局域网伴随服务 / 开机自启 / 状态报告推送都能单独关闭，关闭后重启仍保持关闭
+- ⚙️ **「设置」页集中开关**：自动同步 / 桌面小组件 / 局域网伴随服务 / 开机自启 / 状态报告推送都能单独关闭，关闭后重启仍保持关闭
 - 💾 本地持久化（再次打开自动回显上次数据）
 - 📌 系统托盘常驻（右键菜单：显示窗口 / 隐藏窗口 / 立即同步 / 退出）
 - 🪟 **启动无黑框**：exe 以 Windows **GUI 子系统**链接，双击 / 开机自启 / 托盘重启都不会再弹出 cmd 控制台窗口；它自己拉起的 `adb` / `netsh` / `powershell` 也统一 `CREATE_NO_WINDOW`，不闪窗口
@@ -27,7 +28,7 @@
 - 🌙 **深空玻璃界面**：墨蓝近黑底 + 薄荷青 / 电光蓝双主色，大圆角浮层卡片、细描边、分段控件与真开关；配色与视觉尺度集中在 `src/ui/theme.rs`，可复用视觉组件集中在 `src/ui/components.rs`，Windows 原生标题栏也强制沉浸暗色
 - 🎨 自带应用图标：exe / 任务栏 / 托盘 / 侧边栏共用同一套「心电波形」图案
 - 🛠️ 提供 `just` 任务（`build` / `run` / `clean` / `test` / `icon` / `release` / `bump-version` / `deploy` / `run-workshop`），部署到版本化目录 `C:\workshop\vigorhub-<版本>`
-- 🧪 内置 121 个单元测试覆盖数据解析、去重合并、来源标注、端口顺延、自动同步、图表聚合、ActivityWatch 接入、事件分页翻页逻辑与图标绘制编码
+- 🧪 内置单元测试覆盖数据解析、去重合并、来源标注、端口顺延、自动同步、图表聚合、ActivityWatch 接入、事件分页翻页逻辑、图标绘制编码与小组件数据推导（热力分级 / 分期条宽 / 近 3 晚 / 时间口径）
 
 ---
 
@@ -349,6 +350,8 @@ Windows 的动态端口范围可能被改成从 `1024` 起（本机即如此）�
 just build              # 构建（debug）→ target/debug/vigorhub.exe
 just run                # 构建并运行
 just test               # 运行数据层单元测试
+just test-widgets       # 桌面组件验收（需先 just run；真实鼠标拖动 / 持久化 / 真 Win+D）
+just reset-widget-pos   # 把两张卡恢复默认位置（1203,383 / 1880,70）
 just clean              # 清理 target/
 just icon               # 重新生成应用图标（app.ico / tray.rgba / icon-256.png）
 just release            # 优化构建 → target/release/vigorhub.exe
@@ -594,9 +597,11 @@ src/
 ```
 tools/
 ├── deploy_workshop.ps1 # 版本自增 / 版本化部署 / PE 版本与子系统核对（PowerShell，只发布二进制）
-└── verify_icon.ps1     # 解析 PE 资源目录，核验 exe 内嵌图标（PowerShell）
+├── verify_icon.ps1     # 解析 PE 资源目录，核验 exe 内嵌图标（PowerShell）
+├── test_widgets.ps1    # 桌面组件验收：双进程/几何/命中/真实拖动/持久化/真 Win+D（纯 ASCII）
+└── restore_widget_pos.ps1 # 把两张卡恢复默认位置（测试挪乱后用）
 build.rs                 # 构建期把 app.ico 与版本号写进 exe 资源
-justfile                 # 任务运行器：build/run/clean/test/icon/release/bump-version/deploy/run-workshop/verify-icon
+justfile                 # 任务运行器：build/run/clean/test/test-widgets/icon/release/bump-version/deploy/run-workshop/verify-icon
 
 > **整条构建与发布链路不依赖 Python**：图标生成是 Rust（`src/bin/make_icon.rs`），
 > 部署与核验脚本是 PowerShell（Windows 自带）。机器上没装 Python 也能完整发布。

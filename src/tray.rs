@@ -15,6 +15,8 @@ pub enum TrayCommand {
     Show,
     Hide,
     Sync,
+    /// 桌面小组件显隐开关（`bool` = 是否显示）。
+    Widgets(bool),
     Quit,
 }
 
@@ -27,6 +29,13 @@ pub fn set_sender(tx: async_channel::Sender<TrayCommand>) {
 
 /// 创建托盘图标与菜单，并注册全局菜单事件处理器。
 pub fn create_tray() -> anyhow::Result<()> {
+    // 深空玻璃界面配暗色托盘菜单：Win32 原生菜单默认跟系统亮色，白菜单突兀。
+    // tray-icon 的托盘菜单走裸 TrackPopupMenu（muda 的 MenuTheme 只覆盖窗口菜单），
+    // 所以用 Win10 1809+ 的 uxtheme 未公开序号 API 强制本进程菜单暗色；
+    // 序号是 Win32 圈多年稳定惯例（ysc3839/win32-darkmode 等），取不到函数就
+    // 静默回退系统默认，不影响功能。
+    imp::force_dark_menus();
+
     let icon = make_icon()?;
     let mk = |id: &str, text: &str| {
         MenuItemBuilder::new()
@@ -38,11 +47,14 @@ pub fn create_tray() -> anyhow::Result<()> {
     let show = mk("show", "显示窗口");
     let hide = mk("hide", "隐藏窗口");
     let sync = mk("sync", "立即同步");
+    // 桌面小组件开关：文字不反映当前状态（状态在设置页），点击按当前值翻转。
+    let widgets = mk("widgets", "桌面组件 显示/隐藏");
     let quit = mk("quit", "退出");
     let menu = Menu::with_items(&[
         &show,
         &hide,
         &sync,
+        &widgets,
         &PredefinedMenuItem::separator(),
         &quit,
     ])
@@ -62,6 +74,8 @@ pub fn create_tray() -> anyhow::Result<()> {
             "show" => Some(TrayCommand::Show),
             "hide" => Some(TrayCommand::Hide),
             "sync" => Some(TrayCommand::Sync),
+            // 方向由小组件线程自己的状态镜像决定，菜单文字就不必动态刷新了。
+            "widgets" => Some(TrayCommand::Widgets(!crate::widget_host::is_enabled())),
             "quit" => Some(TrayCommand::Quit),
             _ => None,
         };
@@ -81,6 +95,42 @@ pub fn create_tray() -> anyhow::Result<()> {
 /// 退出时注销菜单事件处理器（托盘图标已通过 `mem::forget` 泄漏，进程退出系统会自动回收）。
 pub fn remove_tray() {
     MenuEvent::set_event_handler(None::<fn(MenuEvent)>);
+}
+
+#[cfg(windows)]
+mod imp {
+    /// uxtheme 未公开序号：让本进程 Win32 菜单（托盘右键）用暗色主题绘制。
+    /// SetPreferredAppMode(ForceDark) + FlushMenuThemes，Win10 1809+ / Win11 均有效。
+    pub fn force_dark_menus() {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        type SetPreferredAppMode = unsafe extern "system" fn(mode: i32) -> i32;
+        type FlushMenuThemes = unsafe extern "system" fn();
+        const FORCE_DARK: i32 = 2; // Default=0 AllowDark=1 ForceDark=2 ForceLight=3
+
+        unsafe {
+            let name: Vec<u16> = "uxtheme.dll\0".encode_utf16().collect();
+            let h = GetModuleHandleW(name.as_ptr());
+            if h.is_null() {
+                return;
+            }
+            // GetProcAddress 按序号取函数：第二个参数传「低 16 位为序号」的指针值。
+            let set_mode: Option<SetPreferredAppMode> =
+                std::mem::transmute(GetProcAddress(h, 135usize as *const u8));
+            let flush: Option<FlushMenuThemes> =
+                std::mem::transmute(GetProcAddress(h, 136usize as *const u8));
+            if let Some(set_mode) = set_mode {
+                set_mode(FORCE_DARK);
+            }
+            if let Some(flush) = flush {
+                flush();
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod imp {
+    pub fn force_dark_menus() {}
 }
 
 /// 托盘图标与 exe 图标用同一套图案：深色圆角方块 + 明亮心电波形。

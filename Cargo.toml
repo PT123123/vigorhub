@@ -5,9 +5,19 @@ edition = "2021"
 description = "VigorHub - 桌面中转站：把手机上手环应用与 gymbuddy 的数据拉取到电脑"
 default-run = "vigorhub"
 
+# 共享库：主程序与桌面小组件进程（vigorhub-widget）共用数据模型 / 渲染代码。
+[lib]
+name = "vigorhub"
+path = "src/lib.rs"
+
 [[bin]]
 name = "vigorhub"
 path = "src/main.rs"
+
+# 桌面小组件的独立进程：只读 state.json、渲染两块卡片，与主进程完全分开。
+[[bin]]
+name = "vigorhub-widget"
+path = "src/bin/widget_main.rs"
 
 # 构建期工具：生成应用图标（assets/app.ico、icon-256.png、tray.rgba）。
 # 原来是 tools/make_icon.py，现在整条构建链路只需要 Rust 工具链。
@@ -31,11 +41,42 @@ flate2 = "1"
 [build-dependencies]
 winresource = { version = "0.1", default-features = false }
 
+# 开发/测试构建只要行号表（函数名 + 行号的回溯照样可用），不要完整调试信息：
+# 之前 dev 构建的 PDB 有 259MB，是 debug 链接慢的最大来源。链接器本身换 rust-lld
+# （见 .cargo/config.toml）。release 不受影响。
+[profile.dev]
+debug = "line-tables-only"
+# test profile 继承 dev。
+
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
+# 桌面小组件：分层子窗口（UpdateLayeredWindow 逐像素 alpha，Rainmeter 同款）
+# + GPU 光栅化（D3D11 → D2D 渲染 → 读回 → 分层窗口呈现，DirectWrite 文字）。
+# 换掉 winpane 的原因：DWM 只对顶层窗口做 alpha 合成，Progman 子窗口的
+# DComp 内容被当不透明处理（黑角、无法半透明）；分层子窗口 Win8+ 支持
+# per-pixel alpha 且能作为桌面层子窗口，是唯一同时满足三者的渲染形态。
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
-    "Win32_Graphics_Dwm",
     "Win32_System_Threading",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
     "Win32_UI_WindowsAndMessaging",
 ] }

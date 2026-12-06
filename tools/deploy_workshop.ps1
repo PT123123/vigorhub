@@ -65,6 +65,11 @@ $Root = Split-Path -Parent $PSScriptRoot
 $CargoToml = Join-Path $Root "Cargo.toml"
 $Binary = Join-Path $Root "target\release\vigorhub.exe"
 
+# 桌面小组件是独立进程（vigorhub-widget.exe）：与主程序并排部署，
+# 由主程序按需拉起/回收（见 src/widget_host.rs）。
+$WidgetBinary = Join-Path $Root "target\release\vigorhub-widget.exe"
+$WidgetExeName = "vigorhub-widget.exe"
+
 $Workshop = "C:\workshop"
 $AppName = "vigorhub"
 $ExeName = "vigorhub.exe"
@@ -375,8 +380,16 @@ $destExe = Join-Path $target $ExeName
 # 不清空目录：版本化目录里可能还放着用户的东西，只覆盖 exe 本身。
 Copy-Item -Path $Binary -Destination $destExe -Force
 
+# 小组件独立进程随主程序一起部署（缺了它只是没有桌面组件，主程序照常跑）。
+if (Test-Path $WidgetBinary) {
+    Copy-Item -Path $WidgetBinary -Destination (Join-Path $target $WidgetExeName) -Force
+} else {
+    Write-Host "[warn] 未找到 $WidgetExeName —— 桌面小组件将不可用（先 cargo build --release）"
+}
+
 Write-Host "[done] deploy 完成:"
 Write-Host "  $destExe"
+if (Test-Path (Join-Path $target $WidgetExeName)) { Write-Host "  $(Join-Path $target $WidgetExeName)" }
 
 # 自检 1：构建产物必须比 Cargo.toml 新（防止「根本没重新构建」就照旧拷贝）
 if ((Get-Item $Binary).LastWriteTimeUtc -lt (Get-Item $CargoToml).LastWriteTimeUtc) {
