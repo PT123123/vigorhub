@@ -9,15 +9,14 @@
 //!
 //! ## 渲染形态（Rainmeter OnDesktop 的形态 + GPU 光栅）
 //! - **桌面层级**：顶层 `WS_EX_LAYERED` 窗口，并设为桌面宿主 Progman 的
-//!   **owned window**（`GWLP_HWNDPARENT`）。系统保证拥有窗口恒在 owner 之上：
-//!   Win+D 把 Progman/DefView 抬到最上层时卡片自动跟随，**零延迟、不消失**——
-//!   与 Rainmeter 皮肤观感一致（实测「先消失再重现」正是靠定时器重锚的锅）。
+//!   **owned window**（`GWLP_HWNDPARENT`，与 Rainmeter OnDesktop 同机制）。
+//!   系统保证拥有窗口恒在 owner 之上：Win+D 把 Progman/DefView 抬到最上层时
+//!   卡片自动跟随，**零延迟、不消失**，且**不需要任何定时器/轮询/WinEvent**——
+//!   正确性来自 z 序不变式本身。实测「先消失再重现」正是旧定时器重锚方案的锅；
+//!   也实测过 Windows 不为此类桌面抬升发任何可订阅的 WinEvent。
 //!   本机（Win11 26200）实测：`HWND_BOTTOM` 会把顶层窗口沉到壁纸之下；而这类
 //!   `TOOLWINDOW|NOACTIVATE` 分层窗口在 Win+D 后依然存活。GPU / 逐像素 alpha /
 //!   桌面层级 / Win+D 四个目标只有这个组合能同时满足。
-//!   兜底：每轮循环（空闲 200ms）用 `WindowFromPoint` 检查桌面层是否压住卡片，
-//!   若压住（owner 约束失效的极端环境）就临时重锚——Windows 不为此类提升发
-//!   任何可订阅的 WinEvent（实测仅有无关的 chrome/zed 事件，不能依赖）。
 //! - **逐像素 alpha**：`UpdateLayeredWindow` 预乘 BGRA；DWM 只对顶层窗口做
 //!   alpha 合成（DComp 子窗口 = 黑角/不透明；分层子窗口跨进程不合成）。
 //! - **GPU 光栅化**：D3D11 + D2D 画进纹理 → staging 读回 → DIB → 分层呈现；
@@ -105,34 +104,6 @@ mod imp {
 
     /// 卡片窗口是否已创建完成（创建过程中的 WM_MOVE 不写入持久化）。
     static PINNED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
-
-    /// 桌面层是否真的压在卡片上（普通应用盖住卡片是设计行为，不处理）。
-    fn desktop_layer_on_top(hwnd: HWND) -> bool {
-        use windows::Win32::Foundation::POINT as WPoint;
-        use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, WindowFromPoint};
-        unsafe {
-            let mut rc = RECT::default();
-            let _ = GetWindowRect(hwnd, &mut rc);
-            let pt = WPoint {
-                x: (rc.left + rc.right) / 2,
-                y: (rc.top + rc.bottom) / 2,
-            };
-            let hit = WindowFromPoint(pt);
-            if hit.is_invalid() {
-                return false;
-            }
-            let mut buf = [0u16; 64];
-            let n = GetClassNameW(hit, &mut buf);
-            if n <= 0 {
-                return false;
-            }
-            let class = String::from_utf16_lossy(&buf[..n as usize]);
-            matches!(
-                class.as_str(),
-                "SHELLDLL_DefView" | "Progman" | "WorkerW"
-            )
-        }
-    }
 
     /// 拖动中的最新位置（屏幕坐标），停稳后落盘。
     static MOVED_FRAG: Mutex<Option<(i32, i32)>> = Mutex::new(None);
@@ -1290,20 +1261,6 @@ mod imp {
                 break;
             }
 
-            // 「显示桌面」（Win+D）时 explorer 会把桌面层（SHELLDLL_DefView 宿主）
-            // 抬到所有窗口之上，卡片会被盖住。实测 Windows **不会**为此发出任何
-            // 可订阅的 WinEvent（窗口没有真实重排，是 DWM 合成层的提升），所以
-            // 只能在每轮消息循环（~20ms）里按窗口命中判断：桌面层一旦压住卡片
-            // 就立即重锚——延迟 ≤1 帧，观感与 Rainmeter 一致。
-            if let Some(c) = cards.as_ref() {
-                if desktop_layer_on_top(c.frag.hwnd) || desktop_layer_on_top(c.sleep.hwnd) {
-                    if let Some(new_anchor) = find_desktop_anchor() {
-                        anchor = new_anchor;
-                    }
-                    place_above_desktop(anchor);
-                }
-            }
-
             // ---- 数据监视：主程序每次落盘（同步/设置变更）这里就会重绘 ----
             if let Some(stamp) = state_stamp() {
                 if Some(stamp) != last_stamp {
@@ -1367,10 +1324,10 @@ mod imp {
                 }
             }
 
-            // 维护（2 秒一次）：更新桌面锚点（explorer 重启会换新 Progman），
-            // 把卡片重新贴到桌面之上；窗口若意外丢失则重建（正常不会发生）。
-            // 2s 而非 10s：Win+D / 显示桌面会临时把 DefView 抬到卡片上面，
-            // 用户回到桌面后期望立刻看到组件（实测 10s 太迟钝）。
+            // 维护（2 秒一次）：桌面宿主若换了（explorer 重启）则更新锚点；
+            // 卡片窗口若意外丢失（例如 owner 被销毁连带销毁）则重建并一次性
+            // 贴回桌面之上。**正常运行时这里不做任何 z 序修补**——Win+D 的
+            // 无缝跟随由 owned window 不变式保证，与这里的频率无关。
             if last_maint.elapsed() >= Duration::from_secs(2) {
                 last_maint = Instant::now();
                 if let Some(new_anchor) = find_desktop_anchor() {
@@ -1382,15 +1339,14 @@ mod imp {
                         render_all(&gpu, &c, &snapshot);
                         c.frag.show();
                         c.sleep.show();
+                        place_above_desktop(anchor);
                         cards = Some(c);
                     }
                 }
-                place_above_desktop(anchor);
             }
 
-            // 拖动中高频泵消息保证跟手；空闲 5Hz 足够——Win+D 的瞬时可见性
-            // 由 owned window（卡片恒在 Progman 之上）保证，不依赖轮询频率；
-            // 这里的 z 检查只是兜底（owner 约束失效的极端环境）。
+            // 拖动中高频泵消息保证跟手，空闲 200ms（5Hz）只负责数据监视与
+            // 窗口存活检查——Win+D 可见性不靠轮询。
             let dragging = DRAG.lock().unwrap().is_some();
             std::thread::sleep(Duration::from_millis(if dragging { 16 } else { 200 }));
         }
