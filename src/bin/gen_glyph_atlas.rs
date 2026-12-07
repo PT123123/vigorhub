@@ -4,10 +4,11 @@
 //! 运行时 `vigorhub-widget.exe` 只需在 CPU 上把字形贴进 DIB，
 //! 不再加载 dwrite.dll / 微软雅黑字体文件（这是私有内存 ~90MB 的主要来源）。
 //!
-//! 2026-12-07 第二版：用户反馈 GDI GGO_GRAY8 版字迹不清晰。
-//! 生成器改用 **DirectWrite 4× 超采样**：构建期仍会临时加载 dwrite.dll，
-//! 但产物是普通 alpha 图集，运行时依旧不加载 DirectWrite / 字体文件。
-//! 4× 灰度图下采样回 96dpi 字号，保留 DirectWrite 的字形与灰度抗锯齿质量。
+//! 2026-12-07 第三版：用户反馈 4× 超采样下采样后的字（尤其睡眠卡片的
+//! 12px 标题和 30px 大数字）发糊。本机三块显示器全是 96dpi，运行时 scale=1，
+//! 所以生成器改为 **DirectWrite 1× 原生渲染**：图集里每个字形就是 DirectWrite
+//! 在 96dpi 下画出的灰度结果，运行时 1:1 取样，清晰度与原 DirectWrite 版一致。
+//! 构建期仍会临时加载 dwrite.dll；产物是普通 alpha 图集，运行时不加载它。
 //!
 //! 用法（在项目根目录）：
 //!   cargo run --release --bin gen_glyph_atlas
@@ -49,11 +50,13 @@ use windows::Win32::Graphics::Gdi::{
 const FONT_FAMILY: &str = "Microsoft YaHei UI";
 /// 皮肤里实际用到的全部字号（96dpi 逻辑像素）。
 const SIZES: [i32; 6] = [8, 9, 10, 11, 12, 30];
-/// 构建期超采样倍率。4× 足够覆盖 8~12px 小字的抗锯齿梯度。
-const SS: usize = 4;
+/// 构建期渲染倍率。1 = DirectWrite 原生 96dpi 字形（清晰度最高）。
+/// 本机全部显示器 96dpi，运行时 scale=1；若以后接入高 DPI 屏且发现放大发虚，
+/// 可把此值调大并让运行时按 scale 选图集，但当前不要下采样，否则小字发糊。
+const SS: usize = 1;
 /// 图集宽度：512 足够放下所有小字号字形；30px 的大字会换行。
 const ATLAS_W: usize = 512;
-/// 魔数 + 版本。v2 = DirectWrite 超采样 + f32 bearing。
+/// 魔数 + 版本。v2 = DirectWrite 渲染 + f32 bearing（格式不变，仅重生成数据）。
 const MAGIC: &[u8; 4] = b"VHG1";
 const VERSION: u32 = 2;
 

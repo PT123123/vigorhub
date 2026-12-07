@@ -21,9 +21,9 @@
 //!   owner 绑定**（owner 会让卡片随 Progman 的前台切换被联动抬升，表现为
 //!   “切回窗口时卡片短暂盖在窗口上”）。层级由 **EVENT_SYSTEM_FOREGROUND**
 //!   驱动：每次前台变化立刻把卡片重贴到「紧贴桌面之上、普通窗口之下」的
-//!   z 带（一次 `SetWindowPos`）；检测到前台是桌面（Win+D）时，在随后
-//!   ~0.9s 的过渡期内每 16ms 重贴一次（Rainmeter 也用过渡期定时器），
-//!   多数情况下桌面层只在动画帧内压过卡片 0–30ms；极少数到 ~150ms，与 shell 动画同帧。
+//!   z 带（一次 `SetWindowPos`）；检测到前台是桌面（Win+D）时，紧接着补一次
+//!   延迟 300ms 的重贴即可（原来 16ms×~1s 的高频重贴会让半透明卡片透出桌面
+//!   图标层的反复重排，肉眼看到组件闪几次）。
 //!   消息泵用 `MsgWaitForMultipleObjectsEx`：空闲阻塞、事件毫秒级唤醒，CPU≈0。
 //!   本机（Win11 26200）实测：`HWND_BOTTOM` 会把顶层窗口沉到壁纸之下；而这类
 //!   `TOOLWINDOW|NOACTIVATE` 分层窗口在 Win+D 后依然存活。GPU / 逐像素 alpha /
@@ -31,9 +31,9 @@
 //! - **逐像素 alpha**：`UpdateLayeredWindow` 预乘 BGRA；DWM 只对顶层窗口做
 //!   alpha 合成（DComp 子窗口 = 黑角/不透明；分层子窗口跨进程不合成）。
 //! - **GPU 光栅化**：D3D11 + D2D 画进纹理 → staging 读回 → DIB → 分层呈现。
-//!   文字不走运行时 DirectWrite：用构建期 DirectWrite 4× 超采样预栅格化的
-//!   字形图集（`glyph_atlas`）在 DIB 里做亚像素双线性合成，省掉 dwrite.dll +
-//!   字体映射的 ~60MB 私有内存开销，同时保留小字灰度/定位质量。
+//!   文字不走运行时 DirectWrite：用构建期 DirectWrite 按 96dpi 原生预栅格化的
+//!   字形图集（`glyph_atlas`）在 DIB 里 1:1 合成，省掉 dwrite.dll + 字体映射的
+//!   ~60MB 私有内存开销，同时保留原生字形灰度质量（本机三屏均 96dpi）。
 //!   卡片只在数据变化/跨天/拖动停稳时重绘。
 //!   注：D2D 普通纹理目标不能显式设 PREMULTIPLIED alpha（E_INVALIDARG），
 //!   传 properties=None 时 D2D 仍正确写入预乘 alpha（实测角=0、体=96/255）。
@@ -1251,9 +1251,9 @@ mod imp {
         let mut last_today = snapshot.today();
         let mut last_maint = Instant::now();
         let mut pos_dirty_at: Option<Instant> = None;
-        // 「显示桌面」过渡期的短时重排窗口（Rainmeter 同样在过渡期用定时器）。
-        let mut burst_until: Option<Instant> = None;
-        let mut last_reband = Instant::now();
+        // Win+D 过渡期只补一次重贴：MIN/FG 两个事件合并到同一个时间点，
+        // 避免原来 16ms 高频 SetWindowPos 造成的图标层重排/组件闪烁。
+        let mut deferred_reband_at: Option<Instant> = None;
 
         loop {
             // 泵消息：命中测试 / 拖动 / WM_MOVE / WM_CLOSE / WinEvent 回调都靠它
@@ -1268,15 +1268,14 @@ mod imp {
                 break;
             }
 
-            // 有窗口开始最小化（Win+D 的早期信号）：立刻重贴并开启 1.2s
-            // 高频过渡重贴，抢在 explorer 把 Progman/DefView 抬上来之前。
+            // 有窗口开始最小化（Win+D 的早期信号）：立即重贴一次，
+            // 并和前台事件合并安排一次 300ms 后补贴。
             if MIN_EVENT.swap(false, Ordering::Relaxed) {
                 if let Some(new_anchor) = find_desktop_anchor() {
                     anchor = new_anchor;
                 }
                 place_above_desktop(anchor);
-                last_reband = Instant::now();
-                burst_until = Some(Instant::now() + Duration::from_millis(1200));
+                deferred_reband_at = Some(Instant::now() + Duration::from_millis(300));
             }
 
             // 前台变化（切窗 / Win+D / 激活桌面）：与 Rainmeter 同模型——
@@ -1287,19 +1286,15 @@ mod imp {
                     anchor = new_anchor;
                 }
                 place_above_desktop(anchor);
-                last_reband = Instant::now();
-                // 「显示桌面」动画期间 shell 会把桌面层再抬一次；Rainmeter 同样
-                // 用过渡期定时器重排。只在桌面前台时开一个 ~0.9s 的短窗口，
-                // 每 16ms 重贴一次；切到普通应用不需要（卡片本就在应用之下）。
+                // 桌面动画期间 shell 可能再把桌面层抬一次；只补一次即可。
+                // 切到普通应用不补（卡片本就在应用之下）。
                 if foreground_is_desktop() {
-                    burst_until = Some(Instant::now() + Duration::from_millis(900));
+                    deferred_reband_at = Some(Instant::now() + Duration::from_millis(300));
                 }
             }
-            if let Some(until) = burst_until {
-                if Instant::now() >= until {
-                    burst_until = None;
-                } else if last_reband.elapsed() >= Duration::from_millis(16) {
-                    last_reband = Instant::now();
+            if let Some(at) = deferred_reband_at {
+                if Instant::now() >= at {
+                    deferred_reband_at = None;
                     if let Some(new_anchor) = find_desktop_anchor() {
                         anchor = new_anchor;
                     }
@@ -1364,8 +1359,8 @@ mod imp {
 
             // 维护（2 秒一次）：桌面宿主若换了（explorer 重启）则更新锚点；
             // 卡片窗口若意外丢失（例如被系统销毁）则重建并一次性
-            // 贴回桌面之上。**正常运行时这里不做任何 z 序修补**——Win+D 的
-            // 无缝跟随由 owned window 不变式保证，与这里的频率无关。
+            // 贴回桌面之上；Win+D 的 z 序跟随已由前台事件 + 一次性补贴处理，
+            // 这里不再做周期性修补。
             if last_maint.elapsed() >= Duration::from_secs(2) {
                 last_maint = Instant::now();
                 if let Some(new_anchor) = find_desktop_anchor() {
@@ -1392,7 +1387,7 @@ mod imp {
             let dragging = DRAG.lock().unwrap().is_some();
             let timeout = if dragging {
                 16
-            } else if burst_until.is_some() {
+            } else if deferred_reband_at.is_some() {
                 16
             } else {
                 200

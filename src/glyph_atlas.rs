@@ -3,8 +3,9 @@
 //! 背景（2026-12-07 内存优化）：
 //! 原先 `vigorhub-widget.exe` 用 DirectWrite 在运行时绘制文字，首次 DrawText
 //! 会加载 dwrite.dll 并映射微软雅黑字体文件，私有内存固定在 ~106MB。
-//! 现在字形在构建期由 `gen_glyph_atlas` 用 DirectWrite 4× 超采样栅格化成
-//! 8-bit alpha 图集，运行时只做「按字形贴进 DIB」的 CPU 混合，
+//! 现在字形在构建期由 `gen_glyph_atlas` 用 DirectWrite 按 96dpi 原生栅格化成
+//! 8-bit alpha 图集（本机全 96dpi，1:1 取样最清晰），运行时只做
+//! 「按字形贴进 DIB」的 CPU 混合，
 //! 不再加载 DirectWrite / 字体文件。
 //!
 //! 图集格式（小端，见 src/bin/gen_glyph_atlas.rs）：
