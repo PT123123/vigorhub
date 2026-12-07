@@ -21,9 +21,11 @@
 //!   owner 绑定**（owner 会让卡片随 Progman 的前台切换被联动抬升，表现为
 //!   “切回窗口时卡片短暂盖在窗口上”）。层级由 **EVENT_SYSTEM_FOREGROUND**
 //!   驱动：每次前台变化立刻把卡片重贴到「紧贴桌面之上、普通窗口之下」的
-//!   z 带（一次 `SetWindowPos`）；检测到前台是桌面（Win+D）时，紧接着补一次
-//!   延迟 300ms 的重贴即可（原来 16ms×~1s 的高频重贴会让半透明卡片透出桌面
-//!   图标层的反复重排，肉眼看到组件闪几次）。
+//!   z 带（几次 `SetWindowPos`）；检测到前台是桌面（Win+D）时，补一次 300ms
+//!   重贴 + 一次 900ms 过渡收尾重贴（原来 16ms×~1s 的高频重贴会让半透明卡片
+//!   透出桌面图标层的反复重排，肉眼看到组件闪几次）。
+//!   重贴会把桌面锚点沉到最底，再把卡片插到「锚点之上紧邻的普通窗口」下面；
+//!   旧版只挪锚点不挪卡片，Win+D 连按两次后卡片仍留在最上层。
 //!   消息泵用 `MsgWaitForMultipleObjectsEx`：空闲阻塞、事件毫秒级唤醒，CPU≈0。
 //!   本机（Win11 26200）实测：`HWND_BOTTOM` 会把顶层窗口沉到壁纸之下；而这类
 //!   `TOOLWINDOW|NOACTIVATE` 分层窗口在 Win+D 后依然存活。GPU / 逐像素 alpha /
@@ -1142,29 +1144,41 @@ mod imp {
         out
     }
 
-    /// 把卡片放到「桌面正上方」：本机顶层窗口用 HWND_BOTTOM 会沉到壁纸
-    /// 之下（不可见），正确姿势是把 Progman 排到卡片后面——卡片因此紧贴
-    /// 桌面之上、被所有普通窗口覆盖，等价于 Rainmeter 的 OnDesktop。
+    /// 把卡片放到「桌面正上方」：先确保桌面锚点是顶层窗口里最底的那个，
+    /// 再把每张卡片插到「锚点之上紧邻的普通窗口」下面。
+    ///
+    /// 旧实现只做 `SetWindowPos(host, card)`（把锚点挪到卡片下面），
+    /// 隐含假设卡片本来就在普通窗口之下。Win+D 连按两次时，系统还原窗口
+    /// 会把无 owner、又拒绝最小化的卡片留在最上层；此时只挪锚点完全不改变
+    /// 卡片相对普通窗口的 z 序，表现为组件盖在恢复后的最大化窗口上。
     fn place_above_desktop(host: isize) {
         use windows_sys::Win32::Foundation::HWND;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            GetWindow, SetWindowPos, GW_HWNDNEXT, HWND_BOTTOM, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE,
         };
         if host == 0 {
             return;
         }
-        for h in find_card_hwnds() {
-            unsafe {
-                // insertAfter = card ⇒ Progman 被移到卡片之下（禁止移动/缩放）
-                SetWindowPos(
-                    host as HWND,
-                    h as HWND,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
+        let host = host as HWND;
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        unsafe {
+            // 锚点必须处在顶层窗口最底部。Win+D 还原时系统可能临时抬升它，
+            // 若不先沉底，GetWindow(host, GW_HWNDNEXT) 拿到的就不是
+            // 「最底层的普通窗口」，卡片仍会落在别的窗口上面。
+            SetWindowPos(host, HWND_BOTTOM, 0, 0, 0, 0, flags);
+            // 锚点之上紧邻的窗口 = z 序最底层的普通窗口。
+            // insertAfter = 它 ⇒ 卡片被排到它之下：紧贴桌面之上、被窗口覆盖。
+            // 本机顶层卡片用 HWND_BOTTOM 会沉到壁纸之下（不可见），
+            // 所以只能借锚点定位。
+            let first_normal = GetWindow(host, GW_HWNDNEXT);
+            for h in find_card_hwnds() {
+                let h = h as HWND;
+                if !first_normal.is_null() && first_normal != h {
+                    SetWindowPos(h, first_normal, 0, 0, 0, 0, flags);
+                }
+                // 锚点再排到卡片之下（双保险，保证桌面层始终在最底）。
+                SetWindowPos(host, h, 0, 0, 0, 0, flags);
             }
         }
     }
@@ -1314,6 +1328,12 @@ mod imp {
                 if Instant::now() >= until {
                     shell_transition_until = None;
                     SHELL_TRANSITION.store(false, Ordering::Relaxed);
+                    // Win+D 还原动画末尾，系统可能再把卡片抬回顶层。
+                    // 过渡结束时补一次真正的 z 带归位（只此一次，非高频，不会闪）。
+                    if let Some(new_anchor) = find_desktop_anchor() {
+                        anchor = new_anchor;
+                    }
+                    place_above_desktop(anchor);
                 }
             }
             if let Some(at) = deferred_reband_at {
