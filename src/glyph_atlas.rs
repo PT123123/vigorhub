@@ -3,24 +3,26 @@
 //! 背景（2026-12-07 内存优化）：
 //! 原先 `vigorhub-widget.exe` 用 DirectWrite 在运行时绘制文字，首次 DrawText
 //! 会加载 dwrite.dll 并映射微软雅黑字体文件，私有内存固定在 ~106MB。
-//! 现在字形在构建期由 `gen_glyph_atlas` 栅格化成 8-bit alpha 图集，
-//! 运行时只做「按字形贴进 DIB」的 CPU 混合，不再加载 DirectWrite / 字体文件。
+//! 现在字形在构建期由 `gen_glyph_atlas` 用 DirectWrite 4× 超采样栅格化成
+//! 8-bit alpha 图集，运行时只做「按字形贴进 DIB」的 CPU 混合，
+//! 不再加载 DirectWrite / 字体文件。
 //!
 //! 图集格式（小端，见 src/bin/gen_glyph_atlas.rs）：
 //!   "VHG1" | version:u32 | font_count:u32
 //!   每个 font: size:f32, bold:u32, baseline:f32, glyph_count:u32,
 //!              atlas_w:u32, atlas_h:u32,
 //!             glyph_count × { ch:u32, advance:f32, x:u16, y:u16, w:u16, h:u16,
-//!                             bx:i16, by:i16 },
+//!                             bx:f32, by:f32 },
 //!             atlas_w*atlas_h 字节 alpha
 
 use std::collections::HashMap;
 
 const DATA: &[u8] = include_bytes!("../assets/glyph_atlas.bin");
 const MAGIC: &[u8; 4] = b"VHG1";
+const VERSION: u32 = 2;
 
-/// 单个字形：`x/y/w/h` 是图集内的像素矩形，`bx/by` 是左上角相对基线的偏移
-/// （GDI GLYPHMETRICS 约定：bx 向右为正、by 向上为正）。
+/// 单个字形：`x/y/w/h` 是图集内的像素矩形，`bx/by` 是相对文字起点/基线的
+/// 96dpi 逻辑像素偏移（保留小数，供运行时做亚像素定位）。
 #[derive(Clone, Copy, Debug)]
 pub struct Glyph {
     pub advance: f32,
@@ -28,15 +30,15 @@ pub struct Glyph {
     pub y: usize,
     pub w: usize,
     pub h: usize,
-    pub bx: i16,
-    pub by: i16,
+    pub bx: f32,
+    pub by: f32,
 }
 
 /// 一组同字号/字重的字形及共享 alpha 图集。
 pub struct AtlasFont {
     pub size: f32,
     pub bold: bool,
-    /// GDI tmAscent：基线相对于 D2D 文本矩形顶部的像素偏移。
+    /// DWrite 基线：基线相对于文字矩形顶部的像素偏移。
     pub baseline: f32,
     pub atlas_w: usize,
     pub alpha: &'static [u8],
@@ -68,9 +70,6 @@ impl<'a> Cursor<'a> {
     fn u16(&mut self) -> u16 {
         u16::from_le_bytes(self.take(2).try_into().unwrap())
     }
-    fn i16(&mut self) -> i16 {
-        i16::from_le_bytes(self.take(2).try_into().unwrap())
-    }
 }
 
 impl GlyphAtlas {
@@ -83,8 +82,7 @@ impl GlyphAtlas {
         if c.take(4) != MAGIC {
             return None;
         }
-        let version = c.u32();
-        if version != 1 {
+        if c.u32() != VERSION {
             return None;
         }
         let count = c.u32() as usize;
@@ -104,36 +102,17 @@ impl GlyphAtlas {
                 let y = c.u16() as usize;
                 let w = c.u16() as usize;
                 let h = c.u16() as usize;
-                let bx = c.i16();
-                let by = c.i16();
-                glyphs.insert(
-                    ch,
-                    Glyph {
-                        advance,
-                        x,
-                        y,
-                        w,
-                        h,
-                        bx,
-                        by,
-                    },
-                );
+                let bx = c.f32();
+                let by = c.f32();
+                glyphs.insert(ch, Glyph { advance, x, y, w, h, bx, by });
             }
             let alpha = c.take(atlas_w * atlas_h);
-            fonts.push(AtlasFont {
-                size,
-                bold,
-                baseline,
-                atlas_w,
-                alpha,
-                glyphs,
-            });
+            fonts.push(AtlasFont { size, bold, baseline, atlas_w, alpha, glyphs });
         }
         Some(Self { fonts })
     }
 
     pub fn font(&self, size: f32, bold: bool) -> Option<&AtlasFont> {
-        // 先精确匹配；皮肤只用几个固定字号，正常路径一次命中。
         if let Some(f) = self
             .fonts
             .iter()
@@ -141,7 +120,6 @@ impl GlyphAtlas {
         {
             return Some(f);
         }
-        // 兜底：最近字号 + 同字重，避免新增字号时整行文字消失。
         self.fonts
             .iter()
             .filter(|f| f.bold == bold)
@@ -169,8 +147,8 @@ impl GlyphAtlas {
 
     /// 把一行文字按 source-over 混合进 BGRA 预乘 DIB。
     ///
-    /// `dst` 是 `UpdateLayeredWindow` 用的预乘 BGRA 缓冲区（每张卡一张）；
-    /// `x/y` 是 96dpi 逻辑坐标，`scale = dpi / 96.0` 转成物理像素。
+    /// 字形起点保留亚像素偏移，采样用双线性插值：这是 DirectWrite 小字
+    /// 清晰度的关键；直接对起点/advance 取整会让中文看起来发虚且重绘时跳 1px。
     pub fn blit(
         &self,
         dst: &mut [u8],
@@ -200,11 +178,17 @@ impl GlyphAtlas {
                 continue;
             };
             if g.w > 0 && g.h > 0 {
-                let dx0 = (pen + g.bx as f32 * scale).round() as i32;
-                let dy0 = (baseline - g.by as f32 * scale).round() as i32;
-                let dw = (g.w as f32 * scale).ceil() as i32;
-                let dh = (g.h as f32 * scale).ceil() as i32;
-                self.blit_glyph(dst, dst_w, dst_h, font, g, dx0, dy0, dw, dh, sr, sg, sb, sa0);
+                let dx_f = pen + g.bx * scale;
+                let dy_f = baseline - g.by * scale;
+                let dx0 = dx_f.floor() as i32;
+                let dy0 = dy_f.floor() as i32;
+                let fx = dx_f - dx0 as f32;
+                let fy = dy_f - dy0 as f32;
+                let dw = (g.w as f32 * scale).ceil() as i32 + 2;
+                let dh = (g.h as f32 * scale).ceil() as i32 + 2;
+                self.blit_glyph(
+                    dst, dst_w, dst_h, font, g, dx0, dy0, fx, fy, scale, dw, dh, sr, sg, sb, sa0,
+                );
             }
             pen += g.advance * scale;
         }
@@ -220,6 +204,9 @@ impl GlyphAtlas {
         g: &Glyph,
         dx0: i32,
         dy0: i32,
+        fx: f32,
+        fy: f32,
+        scale: f32,
         dw: i32,
         dh: i32,
         sr: f32,
@@ -234,14 +221,11 @@ impl GlyphAtlas {
         if cx0 >= cx1 || cy0 >= cy1 {
             return;
         }
-        let sx = g.w as f32 / dw as f32;
-        let sy = g.h as f32 / dh as f32;
         for py in cy0..cy1 {
-            let syy = ((py - dy0) as f32 * sy).min(g.h as f32 - 0.001);
-            let row = font.atlas_w * (g.y + syy as usize);
+            let sy = ((py - dy0) as f32 - fy) / scale;
             for px in cx0..cx1 {
-                let sxx = ((px - dx0) as f32 * sx).min(g.w as f32 - 0.001);
-                let alpha = font.alpha[row + g.x + sxx as usize] as f32 / 255.0;
+                let sx = ((px - dx0) as f32 - fx) / scale;
+                let alpha = sample_alpha(font, g, sx, sy);
                 if alpha <= 0.0 {
                     continue;
                 }
@@ -261,6 +245,27 @@ impl GlyphAtlas {
     }
 }
 
+/// 双线性采样字形 alpha。图集像素中心按整数坐标处理；图集外一圈按 0
+/// 参与插值，这样亚像素偏移为 0.5 时边缘能得到正确的半覆盖，而不是被截断。
+fn sample_alpha(font: &AtlasFont, g: &Glyph, sx: f32, sy: f32) -> f32 {
+    if sx < -1.0 || sy < -1.0 || sx >= g.w as f32 || sy >= g.h as f32 {
+        return 0.0;
+    }
+    let x0 = sx.floor() as i32;
+    let y0 = sy.floor() as i32;
+    let tx = sx - x0 as f32;
+    let ty = sy - y0 as f32;
+    let at = |x: i32, y: i32| -> f32 {
+        if x < 0 || y < 0 || x >= g.w as i32 || y >= g.h as i32 {
+            return 0.0;
+        }
+        font.alpha[(g.y + y as usize) * font.atlas_w + g.x + x as usize] as f32 / 255.0
+    };
+    let a = at(x0, y0) * (1.0 - tx) + at(x0 + 1, y0) * tx;
+    let b = at(x0, y0 + 1) * (1.0 - tx) + at(x0 + 1, y0 + 1) * tx;
+    a * (1.0 - ty) + b * ty
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,7 +274,6 @@ mod tests {
     fn atlas_loads_and_covers_skin_text() {
         let a = GlyphAtlas::load().expect("atlas must parse");
         assert_eq!(a.fonts.len(), 12);
-        // draw_fragment / draw_sleep 的全部静态中文 + 动态文案用到的字符。
         let text = "今日碎片昨晚睡眠近天起睡分—→0123456789h: -/";
         for &size in &[8.0, 9.0, 10.0, 11.0, 12.0, 30.0] {
             for bold in [false, true] {

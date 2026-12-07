@@ -1,6 +1,6 @@
 [package]
 name = "vigorhub"
-version = "0.1.23"
+version = "0.1.24"
 edition = "2021"
 description = "VigorHub - 桌面中转站：把手机上手环应用与 gymbuddy 的数据拉取到电脑"
 default-run = "vigorhub"
@@ -57,7 +57,8 @@ debug = "line-tables-only"
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
 # 桌面小组件：分层子窗口（UpdateLayeredWindow 逐像素 alpha，Rainmeter 同款）
-# + GPU 光栅化（D3D11 → D2D 渲染 → 读回 → 分层窗口呈现，DirectWrite 文字）。
+# + GPU 光栅化（D3D11 → D2D 渲染 → 读回 → 分层窗口呈现；文字用构建期
+#   DirectWrite 超采样图集，运行时不加载 dwrite.dll）。
 # 换掉 winpane 的原因：DWM 只对顶层窗口做 alpha 合成，Progman 子窗口的
 # DComp 内容被当不透明处理（黑角、无法半透明）；分层子窗口 Win8+ 支持
 # per-pixel alpha 且能作为桌面层子窗口，是唯一同时满足三者的渲染形态。

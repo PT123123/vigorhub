@@ -31,8 +31,9 @@
 //! - **逐像素 alpha**：`UpdateLayeredWindow` 预乘 BGRA；DWM 只对顶层窗口做
 //!   alpha 合成（DComp 子窗口 = 黑角/不透明；分层子窗口跨进程不合成）。
 //! - **GPU 光栅化**：D3D11 + D2D 画进纹理 → staging 读回 → DIB → 分层呈现。
-//!   文字不走 DirectWrite：用构建期预栅格化的字形图集（`glyph_atlas`）在
-//!   DIB 里 CPU 合成，省掉 dwrite.dll + 字体映射的 ~60MB 私有内存开销。
+//!   文字不走运行时 DirectWrite：用构建期 DirectWrite 4× 超采样预栅格化的
+//!   字形图集（`glyph_atlas`）在 DIB 里做亚像素双线性合成，省掉 dwrite.dll +
+//!   字体映射的 ~60MB 私有内存开销，同时保留小字灰度/定位质量。
 //!   卡片只在数据变化/跨天/拖动停稳时重绘。
 //!   注：D2D 普通纹理目标不能显式设 PREMULTIPLIED alpha（E_INVALIDARG），
 //!   传 properties=None 时 D2D 仍正确写入预乘 alpha（实测角=0、体=96/255）。
