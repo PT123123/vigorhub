@@ -63,6 +63,12 @@ pub static SKINS: &[SkinSpec] = &[
 pub const DRAG_H: f32 = 30.0;
 
 /// 皮肤统一字体（与原皮肤 FontFace 相同）。
+///
+/// 2026-12-07 起运行时不再用 DirectWrite 画字：字形由构建期工具
+/// `gen_glyph_atlas` 用同名字体栅格化进图集（`assets/glyph_atlas.bin`）。
+/// 这里保留常量作为字体名的唯一说明；改字体需同步改生成器里的 `FONT_FAMILY`
+/// 并重跑 `cargo run --release --bin gen_glyph_atlas`。
+#[allow(dead_code)]
 pub const FONT_FAMILY: &str = "Microsoft YaHei UI";
 
 // ================================================================ 视觉常量

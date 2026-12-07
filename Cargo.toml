@@ -1,6 +1,6 @@
 [package]
 name = "vigorhub"
-version = "0.1.22"
+version = "0.1.23"
 edition = "2021"
 description = "VigorHub - 桌面中转站：把手机上手环应用与 gymbuddy 的数据拉取到电脑"
 default-run = "vigorhub"
@@ -24,6 +24,12 @@ path = "src/bin/widget_main.rs"
 [[bin]]
 name = "make_icon"
 path = "src/bin/make_icon.rs"
+
+# 构建期工具：把卡片用到的字形预栅格化成 alpha 图集（assets/glyph_atlas.bin）。
+# 运行时 widget 只读这张图，不再加载 dwrite.dll / 字体文件。
+[[bin]]
+name = "gen_glyph_atlas"
+path = "src/bin/gen_glyph_atlas.rs"
 
 [dependencies]
 gpui = "0.2.2"

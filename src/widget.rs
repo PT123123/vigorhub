@@ -30,8 +30,10 @@
 //!   桌面层级 / Win+D 四个目标只有这个组合能同时满足。
 //! - **逐像素 alpha**：`UpdateLayeredWindow` 预乘 BGRA；DWM 只对顶层窗口做
 //!   alpha 合成（DComp 子窗口 = 黑角/不透明；分层子窗口跨进程不合成）。
-//! - **GPU 光栅化**：D3D11 + D2D 画进纹理 → staging 读回 → DIB → 分层呈现；
-//!   DirectWrite 文字（微软雅黑 UI）。卡片只在数据变化/跨天/拖动停稳时重绘。
+//! - **GPU 光栅化**：D3D11 + D2D 画进纹理 → staging 读回 → DIB → 分层呈现。
+//!   文字不走 DirectWrite：用构建期预栅格化的字形图集（`glyph_atlas`）在
+//!   DIB 里 CPU 合成，省掉 dwrite.dll + 字体映射的 ~60MB 私有内存开销。
+//!   卡片只在数据变化/跨天/拖动停稳时重绘。
 //!   注：D2D 普通纹理目标不能显式设 PREMULTIPLIED alpha（E_INVALIDARG），
 //!   传 properties=None 时 D2D 仍正确写入预乘 alpha（实测角=0、体=96/255）。
 //! - **拖动**：自实现（`SetCapture` + 手动 `SetWindowPos`），整卡可拖、鼠标
@@ -51,7 +53,7 @@ pub fn run_standalone() {
 
 #[cfg(windows)]
 mod imp {
-    use std::collections::HashMap;
+    use std::cell::RefCell;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
@@ -66,7 +68,7 @@ mod imp {
     use windows::Win32::Graphics::Direct2D::{
         D2D1CreateFactory, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory1, ID2D1Image,
         ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-        D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_ROUNDED_RECT,
+        D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_ROUNDED_RECT,
     };
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
     use windows::Win32::Graphics::Direct3D11::{
@@ -74,11 +76,6 @@ mod imp {
         D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
         D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
         D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
-    };
-    use windows::Win32::Graphics::DirectWrite::{
-        DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
-        DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
-        DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL, DWRITE_WORD_WRAPPING_NO_WRAP,
     };
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
     use windows::Win32::Graphics::Dxgi::IDXGISurface;
@@ -102,9 +99,10 @@ mod imp {
         WM_NCCREATE, WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
 
+    use crate::glyph_atlas::GlyphAtlas;
     use crate::model::AppModel;
     use crate::widget_layout::WidgetSnapshot;
-    use crate::widget_skins::{self as ws, DRAG_H, FONT_FAMILY};
+    use crate::widget_skins::{self as ws, DRAG_H};
 
     const WIDGET_CLASS_NAME: &str = "vigorhub_widget2";
 
@@ -350,9 +348,10 @@ mod imp {
         d3d_ctx: ID3D11DeviceContext,
         d2d_ctx: ID2D1DeviceContext,
         _factory: ID2D1Factory1,
-        dwrite: IDWriteFactory,
         screen_dc: HDC,
-        formats: std::cell::RefCell<HashMap<i64, IDWriteTextFormat>>,
+        /// 构建期预栅格化字形图集。运行时不加载 dwrite.dll / 字体文件，
+        /// 这是私有内存从 ~106MB 降到 ~30MB 的关键。
+        atlas: GlyphAtlas,
     }
 
     impl Gpu {
@@ -383,63 +382,20 @@ mod imp {
                     .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
                     .ok()?;
                 d2d_ctx.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                // 透明目标必须灰度抗锯齿：ClearType 在预乘 alpha 目标上会把
-                // alpha 通道写成噪点（2026-12-06 实测雪花噪点即此因）
-                d2d_ctx.SetTextAntialiasMode(
-                    windows::Win32::Graphics::Direct2D::D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
-                );
 
                 // D2D 上下文按 96 设一次基准；每帧在 Card::present 里按该卡
                 // 所在显示器的真实 DPI 重设（混合缩放屏两张卡比例可不相同）。
                 d2d_ctx.SetDpi(96.0, 96.0);
-                let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
+                let atlas = GlyphAtlas::load()?;
 
                 Some(Gpu {
                     d3d_device,
                     d3d_ctx,
                     d2d_ctx,
                     _factory: factory,
-                    dwrite,
                     screen_dc: GetDC(None),
-                    formats: std::cell::RefCell::new(HashMap::new()),
+                    atlas,
                 })
-            }
-        }
-
-        /// 字体格式缓存。locale 不能传 NULL（CreateTextFormat 会 E_INVALIDARG，
-        /// 表现为所有文字不渲染——2026-12-06 踩过），必须给具体 locale。
-        fn text_format(&self, size_px: f32, bold: bool) -> Option<IDWriteTextFormat> {
-            let key = (size_px as i64) << 1 | bold as i64;
-            if let Some(f) = self.formats.borrow().get(&key) {
-                return Some(f.clone());
-            }
-            unsafe {
-                let family: Vec<u16> = FONT_FAMILY
-                    .encode_utf16()
-                    .chain(std::iter::once(0))
-                    .collect();
-                let locale: Vec<u16> = "zh-cn\0".encode_utf16().collect();
-                let weight = if bold {
-                    DWRITE_FONT_WEIGHT_BOLD
-                } else {
-                    DWRITE_FONT_WEIGHT_NORMAL
-                };
-                let format = self
-                    .dwrite
-                    .CreateTextFormat(
-                        PCWSTR(family.as_ptr()),
-                        None,
-                        weight,
-                        DWRITE_FONT_STYLE_NORMAL,
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        size_px,
-                        PCWSTR(locale.as_ptr()),
-                    )
-                    .map_err(|e| eprintln!("text format fail: {e:?}"))
-                    .ok()?;
-                let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                self.formats.borrow_mut().insert(key, format.clone());
-                Some(format)
             }
         }
     }
@@ -644,9 +600,12 @@ mod imp {
                     b: 0.0,
                     a: 0.0,
                 }));
+                // 文字先入队：D2D 只画背景/条形等图形，字形在 DIB 里用预栅格化
+                // 图集合成（见下方 blit），全程不碰 DirectWrite。
+                let texts = RefCell::new(Vec::new());
                 let frame = FrameD2D {
                     ctx: &gpu.d2d_ctx,
-                    gpu,
+                    texts: &texts,
                 };
                 draw(&frame);
                 let _ = gpu.d2d_ctx.EndDraw(None, None);
@@ -662,6 +621,28 @@ mod imp {
                 {
                     self.copy_rows(mapped.pData, mapped.RowPitch as usize);
                     gpu.d3d_ctx.Unmap(&self.staging, 0);
+                }
+
+                // CPU 字形合成：按本卡 DPI 把 96dpi 逻辑坐标换算成物理像素，
+                // source-over 混合进预乘 BGRA 的 DIB（UpdateLayeredWindow 直接读它）。
+                let pixels = std::slice::from_raw_parts_mut(
+                    self.dib_bits,
+                    self.w as usize * self.h as usize * 4,
+                );
+                let scale = dpi / 96.0;
+                for t in texts.into_inner() {
+                    gpu.atlas.blit(
+                        pixels,
+                        self.w as usize,
+                        self.h as usize,
+                        t.x,
+                        t.y,
+                        &t.s,
+                        t.size,
+                        t.bold,
+                        t.rgba,
+                        scale,
+                    );
                 }
 
                 // 分层窗口呈现（位置已由创建/拖动管理）
@@ -725,10 +706,20 @@ mod imp {
         }
     }
 
+    /// 一帧内延后合成的文字。D2D 只画背景几何，字形在 DIB 里用图集贴。
+    pub(crate) struct QueuedText {
+        pub x: f32,
+        pub y: f32,
+        pub s: String,
+        pub size: f32,
+        pub bold: bool,
+        pub rgba: [u8; 4],
+    }
+
     /// D2D 绘制辅助（借用共享设备上下文）。
     pub(crate) struct FrameD2D<'a> {
         ctx: &'a ID2D1DeviceContext,
-        gpu: &'a Gpu,
+        texts: &'a RefCell<Vec<QueuedText>>,
     }
 
     impl FrameD2D<'_> {
@@ -793,29 +784,14 @@ mod imp {
         }
 
         pub(crate) fn text(&self, x: f32, y: f32, s: &str, size: f32, bold: bool, rgba: [u8; 4]) {
-            let Some(format) = self.gpu.text_format(size, bold) else {
-                return;
-            };
-            let Some(brush) = self.brush(rgba) else {
-                return;
-            };
-            unsafe {
-                let wstr: Vec<u16> = s.encode_utf16().collect();
-                let rect = D2D_RECT_F {
-                    left: x,
-                    top: y,
-                    right: x + 400.0,
-                    bottom: y + size * 2.0,
-                };
-                self.ctx.DrawText(
-                    &wstr,
-                    &format,
-                    &rect,
-                    &brush,
-                    D2D1_DRAW_TEXT_OPTIONS_NONE,
-                    DWRITE_MEASURING_MODE_NATURAL,
-                );
-            }
+            self.texts.borrow_mut().push(QueuedText {
+                x,
+                y,
+                s: s.to_string(),
+                size,
+                bold,
+                rgba,
+            });
         }
     }
 
