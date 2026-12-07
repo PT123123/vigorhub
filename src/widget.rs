@@ -124,6 +124,11 @@ mod imp {
     /// “过渡期高频重贴”，避免显示桌面动画中途把 Progman 抬到卡片上面。
     static MIN_EVENT: AtomicBool = AtomicBool::new(false);
 
+    /// Win+D / 显示桌面动画期间：系统会把顶层窗口按动画轨迹物理挪动，
+    /// 这既造成肉眼闪动，又会通过 WM_MOVE 污染位置持久化。
+    /// 这期间拦掉一切外部移动（用户拖动除外），由主循环在动画结束后清零。
+    static SHELL_TRANSITION: AtomicBool = AtomicBool::new(false);
+
     /// 安装前台窗口监听。采用与 Rainmeter 相同的思路：桌面组件不做 owner
     /// 绑定（owner 会让卡片随 Progman 在前台切换时被联动抬升，表现为
     /// “切回窗口时卡片短暂盖在上面”）；改为在每次前台变化时立即把卡片
@@ -148,8 +153,10 @@ mod imp {
             }
             if event == EVENT_SYSTEM_FOREGROUND {
                 FG_EVENT.store(true, Ordering::Relaxed);
+                SHELL_TRANSITION.store(true, Ordering::Relaxed);
             } else if event == EVENT_SYSTEM_MINIMIZESTART {
                 MIN_EVENT.store(true, Ordering::Relaxed);
+                SHELL_TRANSITION.store(true, Ordering::Relaxed);
             }
         }
         unsafe {
@@ -962,9 +969,9 @@ mod imp {
                 LRESULT(0)
             }
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-            // Win+D 期间系统会按 DPI 变换把窗口重新定位（实测移到显示器之间
-            // 的空隙，不属于任何显示器）。只拦「会被挪出所有显示器」的外部
-            // 移动；落在一块真实显示器上的移动（用户/测试脚本）一律放行。
+            // 拦截非用户驱动的外部移动：① Win+D / 桌面动画期间一律拦
+            // （否则卡片会被动画轨迹物理挪走并闪动）；② 平时只拦会被挪出
+            // 所有显示器的位置（实测动画会把窗口塞进显示器间隙）。
             windows::Win32::UI::WindowsAndMessaging::WM_WINDOWPOSCHANGING => {
                 let wp = lparam.0 as *mut windows::Win32::UI::WindowsAndMessaging::WINDOWPOS;
                 if !wp.is_null()
@@ -975,24 +982,28 @@ mod imp {
                         .0
                         == 0 // SWP_NOMOVE 未置位 = 要挪
                 {
-                    let mut cur = RECT::default();
-                    let _ = GetWindowRect(hwnd, &mut cur);
-                    let (cw, ch) = (cur.right - cur.left, cur.bottom - cur.top);
+                    let mut block = SHELL_TRANSITION.load(Ordering::Relaxed);
                     let (nx, ny) = unsafe { ((*wp).x, (*wp).y) };
-                    let rc = RECT {
-                        left: nx,
-                        top: ny,
-                        right: nx + cw,
-                        bottom: ny + ch,
-                    };
-                    let mon = unsafe {
-                        windows::Win32::Graphics::Gdi::MonitorFromRect(
-                            &rc,
-                            windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONULL,
-                        )
-                    };
-                    if mon.is_invalid() {
-                        eprintln!("widget: blocked off-monitor move to ({nx},{ny})");
+                    if !block {
+                        let mut cur = RECT::default();
+                        let _ = GetWindowRect(hwnd, &mut cur);
+                        let (cw, ch) = (cur.right - cur.left, cur.bottom - cur.top);
+                        let rc = RECT {
+                            left: nx,
+                            top: ny,
+                            right: nx + cw,
+                            bottom: ny + ch,
+                        };
+                        let mon = unsafe {
+                            windows::Win32::Graphics::Gdi::MonitorFromRect(
+                                &rc,
+                                windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONULL,
+                            )
+                        };
+                        block = mon.is_invalid();
+                    }
+                    if block {
+                        eprintln!("widget: blocked external move to ({nx},{ny})");
                         unsafe {
                             (*wp).flags = (*wp).flags
                                 | windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE;
@@ -1002,9 +1013,13 @@ mod imp {
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
             WM_MOVE => {
-                // 顶层窗口的 WM_MOVE lparam 是**物理**屏幕坐标；v5 持久化
-                // 直接存物理坐标（跨显示器 DPI 都无歧义），无需换算。
-                if idx >= 0 && READY.load(Ordering::Relaxed) {
+                // 只有用户拖动才记录位置。系统动画/Win+D 也会发 WM_MOVE，
+                // 若不过滤会把动画中间坐标写进 widget_pos.json（实测踩过）。
+                // 拖动结束时的最终位置由 WM_LBUTTONUP 统一写入。
+                if idx >= 0
+                    && READY.load(Ordering::Relaxed)
+                    && DRAG.lock().unwrap().map(|d| d.hwnd) == Some(hwnd)
+                {
                     let x = (lparam.0 & 0xFFFF) as i16 as i32;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                     let mut q = MOVED.lock().unwrap();
@@ -1254,6 +1269,7 @@ mod imp {
         // Win+D 过渡期只补一次重贴：MIN/FG 两个事件合并到同一个时间点，
         // 避免原来 16ms 高频 SetWindowPos 造成的图标层重排/组件闪烁。
         let mut deferred_reband_at: Option<Instant> = None;
+        let mut shell_transition_until: Option<Instant> = None;
 
         loop {
             // 泵消息：命中测试 / 拖动 / WM_MOVE / WM_CLOSE / WinEvent 回调都靠它
@@ -1276,6 +1292,7 @@ mod imp {
                 }
                 place_above_desktop(anchor);
                 deferred_reband_at = Some(Instant::now() + Duration::from_millis(300));
+                shell_transition_until = Some(Instant::now() + Duration::from_millis(900));
             }
 
             // 前台变化（切窗 / Win+D / 激活桌面）：与 Rainmeter 同模型——
@@ -1290,6 +1307,13 @@ mod imp {
                 // 切到普通应用不补（卡片本就在应用之下）。
                 if foreground_is_desktop() {
                     deferred_reband_at = Some(Instant::now() + Duration::from_millis(300));
+                }
+                shell_transition_until = Some(Instant::now() + Duration::from_millis(900));
+            }
+            if let Some(until) = shell_transition_until {
+                if Instant::now() >= until {
+                    shell_transition_until = None;
+                    SHELL_TRANSITION.store(false, Ordering::Relaxed);
                 }
             }
             if let Some(at) = deferred_reband_at {
