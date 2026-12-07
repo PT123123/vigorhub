@@ -16,7 +16,7 @@ use std::sync::Mutex;
 
 use crate::model::AppModel;
 
-/// 已拉起的子进程句柄。主程序退出/关闭开关时杀掉它。
+/// 已拉起的子进程句柄。主程序退出/关闭开关时优雅请退（超时兜底硬杀）。
 static CHILD: Mutex<Option<std::process::Child>> = Mutex::new(None);
 
 /// 小组件当前应有的显隐状态（托盘菜单翻转方向用）。
@@ -94,7 +94,24 @@ fn start() {
 
 fn stop() {
     if let Some(mut c) = CHILD.lock().unwrap().take() {
-        let _ = c.kill();
+        // 优雅优先：先发 WM_CLOSE 让组件走自己的正常退出链路（窗口销毁、
+        // DirectComposition 目标释放），超时兜底再硬杀——与 instance.rs 的
+        // 「新版本请退旧版本」同一哲学：宁可慢一点，不轻易 TerminateProcess。
+        imp::kill_strays(std::time::Duration::ZERO);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2500);
+        loop {
+            match c.try_wait() {
+                Ok(Some(_)) => break, // 已干净退出
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                _ => {
+                    // 超时（组件卡死）或 try_wait 出错：硬杀兜底
+                    let _ = c.kill();
+                    break;
+                }
+            }
+        }
         let _ = c.wait();
     }
 }
