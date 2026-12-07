@@ -17,12 +17,14 @@
 //! 进程自退；主程序退出时经 `widget_host` 回收子进程。
 //!
 //! ## 渲染形态（Rainmeter OnDesktop 的形态 + GPU 光栅）
-//! - **桌面层级**：顶层 `WS_EX_LAYERED` 窗口，并设为桌面宿主 Progman 的
-//!   **owned window**（`GWLP_HWNDPARENT`，与 Rainmeter OnDesktop 同机制）。
-//!   系统保证拥有窗口恒在 owner 之上：Win+D 把 Progman/DefView 抬到最上层时
-//!   卡片自动跟随，**零延迟、不消失**，且**不需要任何定时器/轮询/WinEvent**——
-//!   正确性来自 z 序不变式本身。实测「先消失再重现」正是旧定时器重锚方案的锅；
-//!   也实测过 Windows 不为此类桌面抬升发任何可订阅的 WinEvent。
+//! - **桌面层级（与 Rainmeter 同模型）**：顶层 `WS_EX_LAYERED` 窗口**不做
+//!   owner 绑定**（owner 会让卡片随 Progman 的前台切换被联动抬升，表现为
+//!   “切回窗口时卡片短暂盖在窗口上”）。层级由 **EVENT_SYSTEM_FOREGROUND**
+//!   驱动：每次前台变化立刻把卡片重贴到「紧贴桌面之上、普通窗口之下」的
+//!   z 带（一次 `SetWindowPos`）；检测到前台是桌面（Win+D）时，在随后
+//!   ~0.9s 的过渡期内每 16ms 重贴一次（Rainmeter 也用过渡期定时器），
+//!   多数情况下桌面层只在动画帧内压过卡片 0–30ms；极少数到 ~150ms，与 shell 动画同帧。
+//!   消息泵用 `MsgWaitForMultipleObjectsEx`：空闲阻塞、事件毫秒级唤醒，CPU≈0。
 //!   本机（Win11 26200）实测：`HWND_BOTTOM` 会把顶层窗口沉到壁纸之下；而这类
 //!   `TOOLWINDOW|NOACTIVATE` 分层窗口在 Win+D 后依然存活。GPU / 逐像素 alpha /
 //!   桌面层级 / Win+D 四个目标只有这个组合能同时满足。
@@ -92,7 +94,8 @@ mod imp {
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
         GetWindowLongPtrW, GetWindowRect, LoadCursorW, PeekMessageW, RegisterClassW,
         SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
-        CREATESTRUCTW, GWLP_HWNDPARENT, GWLP_USERDATA, IDC_ARROW, MA_NOACTIVATE, MSG, PM_REMOVE,
+        MsgWaitForMultipleObjectsEx, MSG_WAIT_FOR_MULTIPLE_OBJECTS_EX_FLAGS, QS_ALLINPUT,
+        CREATESTRUCTW, GWLP_USERDATA, IDC_ARROW, MA_NOACTIVATE, MSG, PM_REMOVE,
         SWP_NOACTIVATE,
         SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_CAPTURECHANGED,
         WM_CLOSE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOVE,
@@ -112,6 +115,85 @@ mod imp {
 
     /// 全部卡片窗口是否已创建完成（创建过程中的 WM_MOVE 不写入持久化）。
     static READY: AtomicBool = AtomicBool::new(false);
+
+    /// 前台窗口变化标记（EVENT_SYSTEM_FOREGROUND：切窗、Win+D、桌面激活）。
+    /// 钩子回调只置位；真正的 z 带重排在主循环里做（与 Rainmeter 同模型）。
+    static FG_EVENT: AtomicBool = AtomicBool::new(false);
+
+    /// 有窗口开始最小化（EVENT_SYSTEM_MINIMIZESTART）。Win+D 在动画一开始
+    /// 就给所有窗口发最小化；这个事件比前台事件早得多，用来提前进入
+    /// “过渡期高频重贴”，避免显示桌面动画中途把 Progman 抬到卡片上面。
+    static MIN_EVENT: AtomicBool = AtomicBool::new(false);
+
+    /// 安装前台窗口监听。采用与 Rainmeter 相同的思路：桌面组件不做 owner
+    /// 绑定（owner 会让卡片随 Progman 在前台切换时被联动抬升，表现为
+    /// “切回窗口时卡片短暂盖在上面”）；改为在每次前台变化时立即把卡片
+    /// 重新贴到桌面锚点之上，过程只花一次 SetWindowPos。
+    fn install_foreground_watch() {
+        use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
+            WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+        };
+        unsafe extern "system" fn on_shell_event(
+            _hook: HWINEVENTHOOK,
+            event: u32,
+            _hwnd: windows_sys::Win32::Foundation::HWND,
+            idobject: i32,
+            _idchild: i32,
+            _thread: u32,
+            _time: u32,
+        ) {
+            if idobject != 0 {
+                return;
+            }
+            if event == EVENT_SYSTEM_FOREGROUND {
+                FG_EVENT.store(true, Ordering::Relaxed);
+            } else if event == EVENT_SYSTEM_MINIMIZESTART {
+                MIN_EVENT.store(true, Ordering::Relaxed);
+            }
+        }
+        unsafe {
+            // 句柄持有到进程结束即可；out-of-context 回调在主循环泵消息时送达。
+            let _fg_hook = SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                std::ptr::null_mut(),
+                Some(on_shell_event),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            );
+            // Win+D 的早期信号（所有窗口被要求最小化）。
+            let _min_hook = SetWinEventHook(
+                EVENT_SYSTEM_MINIMIZESTART,
+                EVENT_SYSTEM_MINIMIZEEND,
+                std::ptr::null_mut(),
+                Some(on_shell_event),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            );
+        }
+    }
+
+    /// 当前前台窗口是不是桌面层（Win+D / 点击桌面后的状态）。
+    fn foreground_is_desktop() -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.is_invalid() {
+                return false;
+            }
+            let mut buf = [0u16; 64];
+            let n = GetClassNameW(hwnd, &mut buf);
+            if n <= 0 {
+                return false;
+            }
+            let class = String::from_utf16_lossy(&buf[..n as usize]);
+            matches!(class.as_str(), "Progman" | "WorkerW" | "SHELLDLL_DefView")
+        }
+    }
 
     /// 拖动/移动后待落盘的位置：(皮肤索引, 物理屏幕坐标)。
     /// 引擎不关心具体是哪块皮肤——按 `SKINS[index].id` 写入持久化。
@@ -423,14 +505,10 @@ mod imp {
                     }
                 };
 
-                // 2) 让卡片成为桌面宿主（Progman）的 **owned window**：
-                // 「显示桌面」把 Progman/DefView 抬到最上层时，系统保证拥有
-                // 窗口始终在 owner 之上——卡片随桌面一起出现，无任何可感知
-                // 延迟（连接收通知、轮询都省了；explorer 重启换宿主时由主循环
-                // 的重建逻辑重新绑定）。
-                if let Some(host) = find_desktop_anchor() {
-                    SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, host);
-                }
+                // 2) 不做 owner 绑定（Rainmeter 的 OnDesktop 也不做）：
+                //    owner 关系会随着 Progman 的前台切换把卡片一起抬升，
+                //    表现为切回窗口时卡片短暂盖在窗口上。桌面层级改由
+                //    主循环里的「前台事件 → 重新贴到桌面锚点之上」维护。
 
                 // 2) GPU 渲染目标纹理（RGBA，D2D 目标）+ 读回 staging
                 let desc = D3D11_TEXTURE2D_DESC {
@@ -1157,6 +1235,7 @@ mod imp {
             eprintln!("widget: class register failed");
             return;
         }
+        install_foreground_watch();
         let Some(anchor0) = find_desktop_anchor() else {
             eprintln!("widget: no desktop anchor (Progman) found");
             return;
@@ -1195,9 +1274,12 @@ mod imp {
         let mut last_today = snapshot.today();
         let mut last_maint = Instant::now();
         let mut pos_dirty_at: Option<Instant> = None;
+        // 「显示桌面」过渡期的短时重排窗口（Rainmeter 同样在过渡期用定时器）。
+        let mut burst_until: Option<Instant> = None;
+        let mut last_reband = Instant::now();
 
         loop {
-            // 泵消息：命中测试 / 拖动 / WM_MOVE / WM_CLOSE 都靠它
+            // 泵消息：命中测试 / 拖动 / WM_MOVE / WM_CLOSE / WinEvent 回调都靠它
             unsafe {
                 let mut msg = MSG::default();
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -1207,6 +1289,45 @@ mod imp {
             }
             if QUIT.load(Ordering::Relaxed) {
                 break;
+            }
+
+            // 有窗口开始最小化（Win+D 的早期信号）：立刻重贴并开启 1.2s
+            // 高频过渡重贴，抢在 explorer 把 Progman/DefView 抬上来之前。
+            if MIN_EVENT.swap(false, Ordering::Relaxed) {
+                if let Some(new_anchor) = find_desktop_anchor() {
+                    anchor = new_anchor;
+                }
+                place_above_desktop(anchor);
+                last_reband = Instant::now();
+                burst_until = Some(Instant::now() + Duration::from_millis(1200));
+            }
+
+            // 前台变化（切窗 / Win+D / 激活桌面）：与 Rainmeter 同模型——
+            // 不做 owner 绑定，而是在这里立刻把卡片重新贴回「紧贴桌面之上、
+            // 位于所有普通窗口之下」的 z 带。一次 SetWindowPos，无轮询。
+            if FG_EVENT.swap(false, Ordering::Relaxed) {
+                if let Some(new_anchor) = find_desktop_anchor() {
+                    anchor = new_anchor;
+                }
+                place_above_desktop(anchor);
+                last_reband = Instant::now();
+                // 「显示桌面」动画期间 shell 会把桌面层再抬一次；Rainmeter 同样
+                // 用过渡期定时器重排。只在桌面前台时开一个 ~0.9s 的短窗口，
+                // 每 16ms 重贴一次；切到普通应用不需要（卡片本就在应用之下）。
+                if foreground_is_desktop() {
+                    burst_until = Some(Instant::now() + Duration::from_millis(900));
+                }
+            }
+            if let Some(until) = burst_until {
+                if Instant::now() >= until {
+                    burst_until = None;
+                } else if last_reband.elapsed() >= Duration::from_millis(16) {
+                    last_reband = Instant::now();
+                    if let Some(new_anchor) = find_desktop_anchor() {
+                        anchor = new_anchor;
+                    }
+                    place_above_desktop(anchor);
+                }
             }
 
             // ---- 数据监视：主程序每次落盘（同步/设置变更）这里就会重绘 ----
@@ -1265,7 +1386,7 @@ mod imp {
             }
 
             // 维护（2 秒一次）：桌面宿主若换了（explorer 重启）则更新锚点；
-            // 卡片窗口若意外丢失（例如 owner 被销毁连带销毁）则重建并一次性
+            // 卡片窗口若意外丢失（例如被系统销毁）则重建并一次性
             // 贴回桌面之上。**正常运行时这里不做任何 z 序修补**——Win+D 的
             // 无缝跟随由 owned window 不变式保证，与这里的频率无关。
             if last_maint.elapsed() >= Duration::from_secs(2) {
@@ -1288,10 +1409,25 @@ mod imp {
                 }
             }
 
-            // 拖动中高频泵消息保证跟手，空闲 200ms（5Hz）只负责数据监视与
-            // 窗口存活检查——Win+D 可见性不靠轮询。
+            // 拖动中高频泵消息保证跟手；空闲用 MsgWait 阻塞等待——
+            // 有消息（含 WinEvent 回调）立即唤醒，超时 200ms 兜底数据监视。
+            // 这样前台事件到 z 重排的延迟是毫秒级，且空闲 CPU ≈ 0。
             let dragging = DRAG.lock().unwrap().is_some();
-            std::thread::sleep(Duration::from_millis(if dragging { 16 } else { 200 }));
+            let timeout = if dragging {
+                16
+            } else if burst_until.is_some() {
+                16
+            } else {
+                200
+            };
+            unsafe {
+                let _ = MsgWaitForMultipleObjectsEx(
+                    None,
+                    timeout,
+                    QS_ALLINPUT,
+                    MSG_WAIT_FOR_MULTIPLE_OBJECTS_EX_FLAGS(0),
+                );
+            }
         }
     }
 

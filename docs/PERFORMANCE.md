@@ -4,8 +4,9 @@
 （`vigorhub.exe`）的空闲资源占用、GPU 活动与 Win+D 过渡行为。
 
 > 结论先行：组件是**独立进程**（排查占用时可以直接在任务管理器里看到它）；
-> 空闲时不渲染（GPU≈0%），也不存在为了 Win+D 而设的 z 序轮询——卡片是桌面宿主
-> Progman 的 owned window，Win+D 的可见性由系统 z 序不变式保证。
+> 空闲时不渲染（GPU≈0%）。桌面层级与 Rainmeter OnDesktop 同模型：卡片**不做
+> owner 绑定**（避免切窗时被 Progman 联动抬升），由 `EVENT_SYSTEM_FOREGROUND`
+> 事件驱动重排 z 带；Win+D 过渡期才开 0.9s 的 16ms 短时重排。
 > 主程序开机自启默认走**托盘后台模式**（不建 GPUI 窗口，≈54 MB），
 > 双击/托盘/点组件标题才按需建窗（≈119 MB），关闭界面即退出程序。
 > 组件进程的 5Hz 循环只做两件事：`state.json` 文件戳变化检查、卡片窗口存活检查。
@@ -114,13 +115,18 @@ just test-widgets
 
 真实 Win+D 热键（`keybd_event` 注入）下，每 20ms 采样卡片中心命中窗口：
 
-- **0 次**命中 `SHELLDLL_DefView` / `Progman` / `WorkerW`（桌面层从未盖住卡片）；
-- 桌面出现后卡片立即可见/可点击；从按键到可点击约 120–130ms，这段时间是
-  shell 自身的最小化动画，不是组件的响应延迟；
-- 位置完全不变（Win+D 是最小化而非移动窗口）。
+- 桌面层（`SHELLDLL_DefView` / `Progman` / `WorkerW`）压过卡片的时间通常为
+  **0–30ms**，极少数落在 shell 显示桌面动画自身的合成帧里（最长约 120–150ms，
+  与动画同帧，非稳定态延迟）；`EVENT_SYSTEM_MINIMIZESTART` 会把过渡期重贴
+  提前到动画一开始，避免几十~几百 ms 的可见空档；
+- 位置完全不变（Win+D 是最小化而非移动窗口）；
+- 结构约束：卡片的 owner 必须为空（owner-coupled 会让卡片在切回窗口时
+  随 Progman 短暂抬升，这就是“切回窗口卡在上面几百毫秒”的根因）。
 
-对应回归断言（`just test-widgets`）：`desktop layer never covers card during Win+D`、
-`card hit-testable after Win+D transition` 连续多轮 PASS。
+对应回归断言（`just test-widgets`）：
+`cards are not owner-coupled to the desktop`、
+`desktop layer covers card only briefly during Win+D`（≤6 个 20ms 采样帧）、
+`card hit-testable after Win+D transition`。
 
 ## 资源模型（为什么空闲开销低）
 
@@ -129,9 +135,10 @@ just test-widgets
 - **按需渲染**：组件进程只在 `state.json` 的 mtime+size 变化、跨天（热力格滚动）、
   拖动停稳（重绘一帧）时执行 D3D11→D2D→DirectWrite 光栅并 `UpdateLayeredWindow`；
   没有动画循环、没有固定的 60fps 刷新。
-- **零 z 序轮询**：Win+D 正确性来自 `GWLP_HWNDPARENT=Progman`（owned window）
-  的系统不变式，不需要定时器、WinEvent 或高频检查；2 秒维护仅做锚点更新与
-  窗口存活检查，正常路径不调用任何 z 序 API。
+- **z 序只在事件/过渡期维护**：前台变化由 `EVENT_SYSTEM_FOREGROUND` 唤醒
+  （`MsgWaitForMultipleObjectsEx` 阻塞空闲，事件毫秒级响应）；普通切换只做
+  一次 `SetWindowPos`；只有检测到“前台=桌面”时，才在随后 0.9s 内每 16ms
+  重贴一次（覆盖 shell 动画的二次抬升）。平时没有定时器、没有常驻轮询。
 - **数据单向**：主程序写 `state.json`，组件进程只读；两者无 IPC 频道、无共享
   渲染资源，主程序退出/崩溃不影响组件进程的渲染循环（组件由 `widget_host` 回收）。
 

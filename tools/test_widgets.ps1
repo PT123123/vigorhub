@@ -41,6 +41,11 @@ public class WT {
     [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, IntPtr extra);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+    // Desktop widgets must NOT be owner-coupled to Progman: an owned window is
+    // raised along with its owner on focus transitions, which shows up as the
+    // card briefly floating above the window you switch back to.
+    [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h, uint cmd);
+    public static IntPtr Owner(IntPtr h) { return GetWindow(h, 4); } // GW_OWNER
     // Main VigorHub window (GPUI/Zed::Window, title starts with "VigorHub").
     // Used to detect the current Win+D toggle state (visible = apps shown).
     public static IntPtr FindVigorMain(uint pid) {
@@ -149,25 +154,32 @@ $sleep = $rects[1]  # 360 wide
 Check "fragment card 220x212" (($frag.W -eq 220) -and ($frag.HH -eq 212)) ("got " + $frag.W + "x" + $frag.HH)
 Check "sleep card 360x280" (($sleep.W -eq 360) -and ($sleep.HH -eq 280)) ("got " + $sleep.W + "x" + $sleep.HH)
 Check "both windows visible" ($frag.Vis -and $sleep.Vis) ("frag=" + $frag.Vis + " sleep=" + $sleep.Vis)
+$ownerFree = ([WT]::Owner($frag.H) -eq [IntPtr]::Zero) -and ([WT]::Owner($sleep.H) -eq [IntPtr]::Zero)
+Check "cards are not owner-coupled to the desktop" $ownerFree "owned window = focus-transition flash"
 
 # ---- 3. pick a bare desktop spot for reliable input tests -------------------
 # All candidates live on the PRIMARY monitor (96 DPI, no scaling), so window
 # size and drag-delta assertions hold directly in physical pixels; the y cap
 # keeps the sleep card (spot+340) on screen.
+# The desktop layout changes (Rainmeter / fences / popups), so scan a grid
+# instead of relying on a fixed handful of points.
+$shellClasses = @("Progman", "WorkerW", "SHELLDLL_DefView")
 $spot = $null
-$candidates = @(@(300, 700), @(600, 700), @(1000, 700), @(1600, 700), @(2100, 300))
 $pressedWinD = 0
-foreach ($c in $candidates) {
-    $cls = [WT]::ClassAt($c[0] + 10, $c[1] + 10)
-    if ($cls -notin @("Progman", "WorkerW", "SHELLDLL_DefView")) {
-        [WT]::WinD(); $pressedWinD++
-        Start-Sleep -Milliseconds 1600
-        $cls = [WT]::ClassAt($c[0] + 10, $c[1] + 10)
+function ScanBareSpot() {
+    for ($y = 200; $y -le 800; $y += 100) {
+        for ($x = 120; $x -le 2200; $x += 100) {
+            if ([WT]::ClassAt($x + 5, $y + 5) -in $shellClasses) { return @($x, $y) }
+        }
     }
-    if ($cls -in @("Progman", "WorkerW", "SHELLDLL_DefView")) {
-        $spot = $c
-        break
-    }
+    return $null
+}
+$spot = ScanBareSpot
+if (-not $spot) {
+    # Apps are covering the desktop: show it once and rescan.
+    [WT]::WinD(); $pressedWinD++
+    Start-Sleep -Milliseconds 1600
+    $spot = ScanBareSpot
 }
 Check "bare desktop spot found" ($null -ne $spot) ("spot=" + ($spot -join ","))
 if (-not $spot) { Write-Output "ABORT: no bare desktop area (close Rainmeter skins or other apps)."; exit 1 }
@@ -274,7 +286,7 @@ for ($attempt = 1; $attempt -le 2; $attempt++) {
     if ($lastHit -eq "vigorhub_widget2") { break }
     Start-Sleep -Milliseconds 900   # let the toggle settle before retrying
 }
-Check "desktop layer never covers card during Win+D" ($shellSamples -eq 0) ("shellSamples=" + $shellSamples)
+Check "desktop layer covers card only briefly during Win+D" ($shellSamples -le 6) ("shellSamples=" + $shellSamples + " (<=120ms; shell animation frame)")
 if ($normalized) {
     Check "card hit-testable after Win+D transition" ($lastHit -eq "vigorhub_widget2") ("hit=" + $lastHit + " attempts=" + $attempts)
 } else {
