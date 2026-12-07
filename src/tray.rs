@@ -70,14 +70,53 @@ pub fn create_tray() -> anyhow::Result<()> {
     .expect("构建托盘菜单");
 
     let tray = TrayIconBuilder::new()
-        .with_tooltip("VigorHub")
+        // 悬停提示带版本号：托盘常驻时这是最直接的版本标识，
+        // 排查「跑的是旧 exe / 新版没生效」不用去翻窗口标题。
+        .with_tooltip(format!("VigorHub v{}", env!("CARGO_PKG_VERSION")))
         .with_icon(icon)
         .with_menu(Box::new(menu))
         .build()?;
 
-    // 全局菜单事件在 tray 内部线程触发；这里只把命令发往主线程的 dispatch 任务，
-    // 避免跨线程直接触碰 GPUI。闭包不捕获任何非 Send 状态，满足 Send + Sync。
-    MenuEvent::set_event_handler(Some(|event: MenuEvent| {
+    // 菜单事件改用 muda 自带的 `MenuEvent::receiver()` 通道，在主循环里
+    // 定时 drain（见 main.rs），不再用 `set_event_handler` 全局回调：
+    // 那个 handler 存在 OnceCell 里只能 set 一次，且当别的库（或重复调用）
+    // 先占了槽位后会静默失效——实测「显示窗口」点击没反应的根因就是它。
+    //
+    // 重要：绝不能同时 set_event_handler(Some(...))，否则事件走 handler、
+    // 不再进 receiver 通道，下面的轮询就永远收不到。
+    MenuEvent::set_event_handler(None::<fn(MenuEvent)>);
+
+    // 起一个独立线程轮询 muda 的事件通道，把菜单点击转成 TrayCommand
+    // 投递到 TRAY_TX（主线程 dispatch 消费）。每 30ms 一次，空闲 CPU≈0。
+    // 不依赖 GPUI 运行时，托盘后台模式（无窗口）下也照常工作。
+    std::thread::Builder::new()
+        .name("vigorhub-tray-poll".into())
+        .spawn(|| loop {
+            for cmd in drain_menu_events() {
+                // dispatch task 的 set_sender 可能还没跑完（尤其托盘后台模式），
+                // 短暂重试，避免启动初期的菜单点击被丢掉。
+                for _ in 0..50 {
+                    if request(cmd) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        })
+        .ok();
+
+    // TrayIcon 含 Rc，不能放进要求 Sync 的静态变量；应用在运行期一直需要托盘，
+    // 直接泄漏它（进程退出时系统会自动回收通知区图标）。
+    std::mem::forget(tray);
+    Ok(())
+}
+
+/// 把 muda 菜单事件通道里的事件转成命令，供主循环定时轮询。
+/// 返回从 receiver 里 drain 出来的命令列表（调用方逐条派发到 GPUI 主线程）。
+pub fn drain_menu_events() -> Vec<TrayCommand> {
+    let mut out = Vec::new();
+    while let Ok(event) = MenuEvent::receiver().try_recv() {
         let id: &str = event.id.as_ref();
         let cmd = match id {
             "show" => Some(TrayCommand::Show),
@@ -89,16 +128,10 @@ pub fn create_tray() -> anyhow::Result<()> {
             _ => None,
         };
         if let Some(cmd) = cmd {
-            if let Some(tx) = TRAY_TX.lock().unwrap().as_ref() {
-                let _ = tx.send(cmd);
-            }
+            out.push(cmd);
         }
-    }));
-
-    // TrayIcon 含 Rc，不能放进要求 Sync 的静态变量；应用在运行期一直需要托盘，
-    // 直接泄漏它（进程退出时系统会自动回收通知区图标）。
-    std::mem::forget(tray);
-    Ok(())
+    }
+    out
 }
 
 /// 退出时注销菜单事件处理器（托盘图标已通过 `mem::forget` 泄漏，进程退出系统会自动回收）。

@@ -185,24 +185,6 @@ mod imp {
         }
     }
 
-    /// 当前前台窗口是不是桌面层（Win+D / 点击桌面后的状态）。
-    fn foreground_is_desktop() -> bool {
-        use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
-        unsafe {
-            let hwnd = GetForegroundWindow();
-            if hwnd.is_invalid() {
-                return false;
-            }
-            let mut buf = [0u16; 64];
-            let n = GetClassNameW(hwnd, &mut buf);
-            if n <= 0 {
-                return false;
-            }
-            let class = String::from_utf16_lossy(&buf[..n as usize]);
-            matches!(class.as_str(), "Progman" | "WorkerW" | "SHELLDLL_DefView")
-        }
-    }
-
     /// 拖动/移动后待落盘的位置：(皮肤索引, 物理屏幕坐标)。
     /// 引擎不关心具体是哪块皮肤——按 `SKINS[index].id` 写入持久化。
     static MOVED: Mutex<Vec<(usize, (i32, i32))>> = Mutex::new(Vec::new());
@@ -1154,7 +1136,7 @@ mod imp {
     fn place_above_desktop(host: isize) {
         use windows_sys::Win32::Foundation::HWND;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetWindow, SetWindowPos, GW_HWNDNEXT, HWND_BOTTOM, SWP_NOACTIVATE, SWP_NOMOVE,
+            GetWindow, SetWindowPos, GW_HWNDPREV, HWND_BOTTOM, SWP_NOACTIVATE, SWP_NOMOVE,
             SWP_NOSIZE,
         };
         if host == 0 {
@@ -1162,24 +1144,41 @@ mod imp {
         }
         let host = host as HWND;
         let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        let cards = find_card_hwnds();
+        if cards.is_empty() {
+            return;
+        }
         unsafe {
-            // 锚点必须处在顶层窗口最底部。Win+D 还原时系统可能临时抬升它，
-            // 若不先沉底，GetWindow(host, GW_HWNDNEXT) 拿到的就不是
-            // 「最底层的普通窗口」，卡片仍会落在别的窗口上面。
-            SetWindowPos(host, HWND_BOTTOM, 0, 0, 0, 0, flags);
-            // 锚点之上紧邻的窗口 = z 序最底层的普通窗口。
-            // insertAfter = 它 ⇒ 卡片被排到它之下：紧贴桌面之上、被窗口覆盖。
-            // 本机顶层卡片用 HWND_BOTTOM 会沉到壁纸之下（不可见），
-            // 所以只能借锚点定位。
-            let first_normal = GetWindow(host, GW_HWNDNEXT);
-            for h in find_card_hwnds() {
-                let h = h as HWND;
-                if !first_normal.is_null() && first_normal != h {
-                    SetWindowPos(h, first_normal, 0, 0, 0, 0, flags);
-                }
-                // 锚点再排到卡片之下（双保险，保证桌面层始终在最底）。
-                SetWindowPos(host, h, 0, 0, 0, 0, flags);
+            // ① 先把所有卡片沉到 HWND_BOTTOM「清场」。
+            // 这一步是上次修复遗漏的关键：如果卡片已经被 Win+D 系统抬到最上层，
+            // 只在循环外取一次边界就重排，卡片自己可能正是那个边界，
+            // 结果怎么挪都还在普通窗口上面。全部沉底后 z 序才是干净的。
+            for &h in &cards {
+                SetWindowPos(h as HWND, HWND_BOTTOM, 0, 0, 0, 0, flags);
             }
+            SetWindowPos(host, HWND_BOTTOM, 0, 0, 0, 0, flags);
+
+            // ② 锚点之上紧邻的窗口 = z 序最底层的普通窗口。
+            // 方向必须是 GW_HWNDPREV（Z 序中在 host 之上的那个）；
+            // 上次误用 GW_HWNDNEXT 拿到的是锚点下面/壁纸层，卡片因此没被压下去。
+            let mut boundary = GetWindow(host, GW_HWNDPREV);
+            while !boundary.is_null() && cards.iter().any(|&c| c == boundary as isize) {
+                boundary = GetWindow(boundary, GW_HWNDPREV);
+            }
+
+            // ③ 依次把卡片插到边界之下：第一张贴在 boundary 后面，
+            // 后续每张贴在前一张后面，最终顺序 boundary > card1 > ... > cardN > host。
+            // 本机顶层卡片不能直接用 HWND_BOTTOM 定位（会沉到壁纸下不可见），
+            // 所以借锚点 + 边界来放。
+            let mut prev = boundary;
+            for &h in &cards {
+                let h = h as HWND;
+                if !prev.is_null() && prev != h {
+                    SetWindowPos(h, prev, 0, 0, 0, 0, flags);
+                }
+                prev = h;
+            }
+            SetWindowPos(host, prev, 0, 0, 0, 0, flags);
         }
     }
 
@@ -1317,11 +1316,10 @@ mod imp {
                     anchor = new_anchor;
                 }
                 place_above_desktop(anchor);
-                // 桌面动画期间 shell 可能再把桌面层抬一次；只补一次即可。
-                // 切到普通应用不补（卡片本就在应用之下）。
-                if foreground_is_desktop() {
-                    deferred_reband_at = Some(Instant::now() + Duration::from_millis(300));
-                }
+                // Win+D 有两个方向：显示桌面（前台变桌面）和恢复窗口（前台变回
+                // 普通应用）。两个方向 shell 都可能在我们重贴之后再把卡片抬一次，
+                // 所以统一补一次 300ms 重贴，不再用 foreground_is_desktop 过滤。
+                deferred_reband_at = Some(Instant::now() + Duration::from_millis(300));
                 shell_transition_until = Some(Instant::now() + Duration::from_millis(900));
             }
             if let Some(until) = shell_transition_until {
