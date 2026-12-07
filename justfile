@@ -25,9 +25,19 @@ icon:
 build:
     cargo build
 
-# 运行应用。桌面小组件是独立进程（vigorhub-widget.exe），主程序启动时
-# 会在同目录找它并拉起——先确保两个 bin 都构建过（cargo run 默认只构建主程序）。
-run:
+# 桌面组件是独立仓库 GlassDeck（..\glassdeck\）：构建 debug + release 两个
+# profile，并拷到 vigorhub 自己的 target\debug 与 target\release——
+# widget_host 只会在主 exe 同目录找 glassdeck.exe，缺了就不拉起（托盘无报错，
+# 只有 stderr 一行日志，很容易以为"组件坏了"）。
+widget-exe:
+    cargo build --quiet --manifest-path ../glassdeck/Cargo.toml
+    cargo build --quiet --release --manifest-path ../glassdeck/Cargo.toml
+    cp -f ../glassdeck/target/debug/glassdeck.exe target/debug/glassdeck.exe
+    cp -f ../glassdeck/target/release/glassdeck.exe target/release/glassdeck.exe
+
+# 运行应用。桌面小组件是独立进程（glassdeck.exe，来自 ..\glassdeck 仓库），
+# 主程序启动时会在同目录找它并拉起——widget-exe 保证它总在位。
+run: widget-exe
     cargo build
     cargo run --bin vigorhub
 
@@ -59,8 +69,8 @@ perf-startup:
     powershell -NoProfile -ExecutionPolicy Bypass -File tools/measure_widget_startup.ps1 -Exe "target\release\vigorhub.exe"
 
 # 先刷新图标：exe 里的图标是构建期静态资源，改了绘制代码却用旧 ico 会永远显示旧图案。
-# 发布构建（优化，产物在 target/release）。
-release: icon
+# 发布构建（优化，产物在 target/release）。widget-exe 保证同目录有 glassdeck.exe。
+release: icon widget-exe
     cargo build --release
 
 # 推进 Cargo.toml 的 patch 版本号（deploy 会在构建前调用）。
@@ -72,7 +82,8 @@ bump-version:
 # -NoBump 阶段会核对 exe 内嵌 FileVersion 与目录名是否一致、以及 exe 是不是 GUI 子系统
 # （控制台子系统会让启动主界面时弹出一个 cmd 黑框），不一致就报错。
 # 发布构建并部署到 C:\workshop\vigorhub-<版本>\vigorhub.exe（每次 PATCH +1）。
-deploy: icon bump-version
+# deploy 脚本会从 ..\glassdeck\target\release 拷 glassdeck.exe 一起进版本目录。
+deploy: icon widget-exe bump-version
     cargo build --release
     powershell -NoProfile -ExecutionPolicy Bypass -File tools/deploy_workshop.ps1 -NoBump
 
