@@ -3,7 +3,7 @@
 //! 存入本地 JSON，并在 GPUI 窗口里展示训练 / 睡眠 / 心率的汇总与图表。
 //! 同时提供系统托盘（显示/隐藏/同步/退出）与开机自启（注册表 Run 键）。
 //!
-//! 桌面小组件（今日碎片 / 昨晚睡眠）运行在**独立进程** `vigorhub-widget.exe`
+//! 桌面组件（今日碎片 / 昨晚睡眠）运行在**独立进程** `glassdeck.exe`
 //! 里（见 `widget_host` 与 `widget`），主程序只负责拉起/回收，不渲染卡片。
 
 // 本程序是 GUI 应用，exe 必须以「Windows GUI 子系统」链接。
@@ -107,7 +107,7 @@ fn main() {
             bind_keys(cx);
 
             // 应用退出（窗口关闭或托盘退出）时显式收掉 LAN / AW 线程与端口，
-            // 以及独立的桌面小组件进程。
+            // 以及独立的桌面组件进程。
             cx.on_app_quit(|_| async {
                 vigorhub::lan::shutdown();
                 vigorhub::aw::shutdown();
@@ -253,7 +253,7 @@ fn main() {
             // 唤出界面（避免起第二实例）。
             vigorhub::ipc_host::spawn_host();
 
-            // 桌面小组件（今日碎片 / 昨晚睡眠）：独立进程，这里只负责拉起；
+            // 桌面组件（今日碎片 / 昨晚睡眠）：独立进程，这里只负责拉起；
             // 数据经 state.json 单向传递（主程序落盘 → 组件进程读盘重绘）。
             vigorhub::widget_host::start_if_enabled(&model);
 

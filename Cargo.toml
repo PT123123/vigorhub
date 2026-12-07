@@ -14,22 +14,15 @@ path = "src/lib.rs"
 name = "vigorhub"
 path = "src/main.rs"
 
-# 桌面小组件的独立进程：只读 state.json、渲染两块卡片，与主进程完全分开。
-[[bin]]
-name = "vigorhub-widget"
-path = "src/bin/widget_main.rs"
+# 桌面组件已拆分为独立仓库 GlassDeck（..\glassdeck\，公开仓库）：
+# 主程序只负责拉起/回收（src/widget_host.rs），渲染代码不再在本仓库。
 
 # 构建期工具：生成应用图标（assets/app.ico、icon-256.png、tray.rgba）。
 # 原来是 tools/make_icon.py，现在整条构建链路只需要 Rust 工具链。
+# （字形图集生成器 gen_glyph_atlas 已随桌面组件迁到独立仓库 GlassDeck。）
 [[bin]]
 name = "make_icon"
 path = "src/bin/make_icon.rs"
-
-# 构建期工具：把卡片用到的字形预栅格化成 alpha 图集（assets/glyph_atlas.bin）。
-# 运行时 widget 只读这张图，不再加载 dwrite.dll / 字体文件。
-[[bin]]
-name = "gen_glyph_atlas"
-path = "src/bin/gen_glyph_atlas.rs"
 
 [dependencies]
 gpui = "0.2.2"
@@ -56,29 +49,8 @@ debug = "line-tables-only"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
-# 桌面小组件：分层子窗口（UpdateLayeredWindow 逐像素 alpha，Rainmeter 同款）
-# + GPU 光栅化（D3D11 → D2D 渲染 → 读回 → 分层窗口呈现；文字用构建期
-#   DirectWrite 原生图集，运行时不加载 dwrite.dll）。
-# 换掉 winpane 的原因：DWM 只对顶层窗口做 alpha 合成，Progman 子窗口的
-# DComp 内容被当不透明处理（黑角、无法半透明）；分层子窗口 Win8+ 支持
-# per-pixel alpha 且能作为桌面层子窗口，是唯一同时满足三者的渲染形态。
-windows = { version = "0.62", features = [
-    "Win32_Foundation",
-    "Win32_Security",
-    "Win32_System_Threading",
-    "Win32_Graphics_Direct2D",
-    "Win32_Graphics_Direct2D_Common",
-    "Win32_Graphics_DirectWrite",
-    "Win32_Graphics_Direct3D",
-    "Win32_Graphics_Direct3D11",
-    "Win32_Graphics_Dxgi",
-    "Win32_Graphics_Dxgi_Common",
-    "Win32_Graphics_Gdi",
-    "Win32_System_LibraryLoader",
-    "Win32_UI_HiDpi",
-    "Win32_UI_Input_KeyboardAndMouse",
-    "Win32_UI_WindowsAndMessaging",
-] }
+# 主程序只用 windows-sys（托盘 / 标题栏 / 单实例 / 拉起组件进程）。
+# 桌面组件渲染（windows crate + D2D/D3D/DComp）已迁独立仓库 GlassDeck。
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_Threading",

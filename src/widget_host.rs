@@ -1,10 +1,14 @@
-//! 主程序侧：拉起 / 回收独立的桌面小组件进程（`vigorhub-widget.exe`）。
+//! 主程序侧：拉起 / 回收独立的桌面组件进程（GlassDeck，`glassdeck.exe`）。
 //!
 //! 进程拆分（2026-12-06）：
-//! - 小组件渲染在独立进程里跑，主程序只负责按 `widgets_enabled` 拉起/回收，
+//! - 桌面组件渲染在独立进程里跑，主程序只负责按 `widgets_enabled` 拉起/回收，
 //!   两台程序的 CPU/GPU/内存占用在任务管理器里分得清；
-//! - 数据通过 `state.json` 单向传递：主程序每次落盘后小组件自己发现文件变化，
-//!   小组件**不反向调用**主程序的任何东西（除点标题时唤醒主窗口外）。
+//! - 数据通过 `state.json` 单向传递：主程序每次落盘后组件自己发现文件变化，
+//!   组件**不反向调用**主程序的任何东西（除点标题时启动宿主 exe 外）。
+//!
+//! GlassDeck 是独立仓库（`..\glassdeck\`），从 0.1.30 起替代内嵌的
+//! glassdeck.exe。框架与宿主解耦：拉起时用命令行传数据文件路径
+//! （`--state`）与宿主 exe 路径（`--host`），数据契约是纯 JSON。
 //!
 //! 仅 Windows 真正拉起子进程；非 Windows 为空实现（同 autostart.rs）。
 
@@ -27,15 +31,15 @@ fn set_enabled_flag(on: bool) {
     ENABLED.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// 小组件 exe 与主程序同目录（版本化部署 `C:\workshop\vigorhub-<版本>\` 里两个
-/// exe 并排放置；开发时同在 `target\debug\`）。
+/// GlassDeck exe 与主程序同目录（版本化部署 `C:\workshop\vigorhub-<版本>\` 里
+/// 并排放置；开发时同在 `target\debug\`，glassdeck 单独构建后拷贝或软链）。
 fn widget_exe_path() -> Option<std::path::PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
     let name = if cfg!(windows) {
-        "vigorhub-widget.exe"
+        "glassdeck.exe"
     } else {
-        "vigorhub-widget"
+        "glassdeck"
     };
     let path = dir.join(name);
     path.exists().then_some(path)
@@ -76,10 +80,10 @@ fn start() {
     imp::kill_strays(std::time::Duration::from_millis(400));
 
     let Some(path) = widget_exe_path() else {
-        eprintln!("widget host: vigorhub-widget.exe not found next to the main exe");
+        eprintln!("widget host: glassdeck.exe not found next to the main exe");
         return;
     };
-    let spawned = imp::spawn_widget(&path);
+    let spawned = imp::spawn_widget(&path, crate::store::state_path());
     match spawned {
         Ok(c) => {
             *child = Some(c);
@@ -101,16 +105,23 @@ mod imp {
     use std::process::Child;
     use std::time::Duration;
 
-    /// CREATE_NO_WINDOW：小组件是 GUI 子系统程序，这里再保险一次不闪控制台。
+    /// CREATE_NO_WINDOW：组件是 GUI 子系统程序，这里再保险一次不闪控制台。
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    pub fn spawn_widget(path: &std::path::Path) -> std::io::Result<Child> {
+    /// 拉起 GlassDeck：传数据文件路径（`--state`）与宿主 exe（`--host`，
+    /// 点卡片标题时启动/唤醒主程序）。框架与宿主是纯命令行 + JSON 契约。
+    pub fn spawn_widget(path: &std::path::Path, state_path: std::path::PathBuf) -> std::io::Result<Child> {
+        let host = std::env::current_exe().ok();
         std::process::Command::new(path)
+            .arg("--state")
+            .arg(&state_path)
+            .arg("--host")
+            .arg(host.as_deref().unwrap_or(std::path::Path::new("")))
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
     }
 
-    /// 给残留的小组件窗口发 WM_CLOSE（它的 WndProc 收到后会干净退出）。
+    /// 给残留的组件窗口发 WM_CLOSE（它的 WndProc 收到后会干净退出）。
     pub fn kill_strays(wait: Duration) {
         use windows_sys::Win32::Foundation::HWND;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -131,7 +142,7 @@ mod imp {
                     buf.len() as i32,
                 )
             };
-            if n > 0 && String::from_utf16_lossy(&buf[..n as usize]) == "vigorhub_widget2" {
+            if n > 0 && String::from_utf16_lossy(&buf[..n as usize]) == "glassdeck_card" {
                 out.push(hwnd as isize);
             }
             1
@@ -157,7 +168,10 @@ mod imp {
 mod imp {
     use std::process::Child;
 
-    pub fn spawn_widget(_path: &std::path::Path) -> std::io::Result<Child> {
+    pub fn spawn_widget(
+        _path: &std::path::Path,
+        _state_path: std::path::PathBuf,
+    ) -> std::io::Result<Child> {
         Err(std::io::Error::other("widget process is Windows-only"))
     }
 

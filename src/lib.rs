@@ -1,11 +1,10 @@
-//! VigorHub 共享库：主程序（vigorhub.exe）与桌面小组件进程（vigorhub-widget.exe）
-//! 共用同一套数据模型、时间口径、小组件渲染与推导代码。
+//! VigorHub 共享库：主程序（vigorhub.exe）的数据模型、同步、托盘与主界面。
 //!
-//! 进程分工（2026-12-06 起）：
+//! 进程分工（2026-12-08 起）：
 //! - `vigorhub.exe`：同步 / 托盘 / GPUI 主界面 / 数据落盘（state.json）；
-//! - `vigorhub-widget.exe`：**独立进程**，只读 state.json 渲染两块桌面卡片，
-//!   自己持有 D3D11/D2D 设备与窗口，不占用主进程的 UI / 事件循环。
-//!   主程序负责拉起与回收（`widget_host`），排查进程占用时一目了然。
+//! - `glassdeck.exe`（独立仓库 GlassDeck）：**独立进程**的 Win11 桌面组件框架，
+//!   只读 state.json 渲染桌面卡片，自己持有窗口/渲染设备/拖动/位置持久化，
+//!   不占用主进程的 UI / 事件循环。主程序负责拉起与回收（`widget_host`）。
 
 pub mod adb;
 pub mod autostart;
@@ -26,8 +25,6 @@ pub mod store;
 pub mod sync;
 pub mod tray;
 pub mod ui;
-pub mod widget;
-pub mod glyph_atlas;
 pub mod ipc_host;
 pub mod widget_host;
 

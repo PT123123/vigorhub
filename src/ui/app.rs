@@ -220,8 +220,8 @@ impl RootView {
         });
     }
 
-    /// 切换桌面小组件（今日碎片 / 昨晚睡眠卡片）的显隐：落盘设置，
-    /// 由 widget_host 拉起 / 回收独立的小组件进程（vigorhub-widget.exe）。
+    /// 切换桌面组件（今日碎片 / 昨晚睡眠卡片）的显隐：落盘设置，
+    /// 由 widget_host 拉起 / 回收独立的小组件进程（glassdeck.exe）。
     fn toggle_widgets(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         let new_state = {
             let m = self.model.read(cx);
@@ -1888,7 +1888,7 @@ impl RootView {
             ))
             .child(self.setting_row(
                 "icons/overview.svg",
-                "桌面小组件",
+                "桌面组件",
                 widgets_desc,
                 m.widgets_enabled,
                 "settings-widgets",

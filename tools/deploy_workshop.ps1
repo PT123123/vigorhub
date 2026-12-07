@@ -65,10 +65,11 @@ $Root = Split-Path -Parent $PSScriptRoot
 $CargoToml = Join-Path $Root "Cargo.toml"
 $Binary = Join-Path $Root "target\release\vigorhub.exe"
 
-# 桌面小组件是独立进程（vigorhub-widget.exe）：与主程序并排部署，
-# 由主程序按需拉起/回收（见 src/widget_host.rs）。
-$WidgetBinary = Join-Path $Root "target\release\vigorhub-widget.exe"
-$WidgetExeName = "vigorhub-widget.exe"
+# 桌面组件是独立仓库 GlassDeck（Win11 桌面组件框架）：与主程序并排部署，
+# 由主程序按需拉起/回收（见 src/widget_host.rs）。产物路径在 vigorhub 同级
+# 目录 ..\glassdeck\target\release\glassdeck.exe。
+$WidgetBinary = Join-Path (Split-Path -Parent $Root) "glassdeck\target\release\glassdeck.exe"
+$WidgetExeName = "glassdeck.exe"
 
 $Workshop = "C:\workshop"
 $AppName = "vigorhub"
