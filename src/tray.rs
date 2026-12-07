@@ -27,6 +27,15 @@ pub fn set_sender(tx: async_channel::Sender<TrayCommand>) {
     *TRAY_TX.lock().unwrap() = Some(tx);
 }
 
+/// 从任意线程请求一个命令（隐藏 IPC 窗口等非托盘来源使用）。
+/// 返回是否有接收端（主循环尚未就绪时为 false）。
+pub fn request(cmd: TrayCommand) -> bool {
+    match TRAY_TX.lock().unwrap().clone() {
+        Some(tx) => tx.try_send(cmd).is_ok(),
+        None => false,
+    }
+}
+
 /// 创建托盘图标与菜单，并注册全局菜单事件处理器。
 pub fn create_tray() -> anyhow::Result<()> {
     // 深空玻璃界面配暗色托盘菜单：Win32 原生菜单默认跟系统亮色，白菜单突兀。

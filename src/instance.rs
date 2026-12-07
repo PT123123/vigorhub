@@ -51,7 +51,7 @@ mod imp {
         PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible,
+        EnumWindows, FindWindowW, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible,
         PostMessageW, WM_CLOSE,
     };
 
@@ -63,7 +63,10 @@ mod imp {
     struct Scan {
         self_pid: u32,
         current: String,
+        /// 可见主窗口：发 WM_CLOSE（旧版本链路）。
         hits: Vec<(HWND, u32)>,
+        /// 托盘后台模式实例的 IPC 隐藏窗口：发 IPC_QUIT（新版本链路）。
+        ipc_hits: Vec<(HWND, u32)>,
     }
 
     pub fn retire_legacy_instances() -> RetireOutcome {
@@ -74,13 +77,37 @@ mod imp {
             self_pid: unsafe { GetCurrentProcessId() },
             current: norm(&current.to_string_lossy()),
             hits: Vec::new(),
+            ipc_hits: Vec::new(),
         };
 
         // EnumWindows 同步回调；指针只在本次调用期间有效，不跨线程。
         unsafe {
             EnumWindows(Some(collect), &mut scan as *mut Scan as isize);
         }
-        if scan.hits.is_empty() {
+        // 托盘后台模式的旧实例没有可见主窗口（WM_CLOSE 打不到它），
+        // 通过隐藏 IPC 窗口投递 IPC_QUIT 走正常退出链路。
+        unsafe {
+            let class: Vec<u16> = crate::ipc_host::IPC_WINDOW_CLASS
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let ipc = FindWindowW(class.as_ptr(), std::ptr::null());
+            if !ipc.is_null() {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(ipc, &mut pid);
+                if pid != 0
+                    && pid != scan.self_pid
+                    && !scan.hits.iter().any(|(_, p)| *p == pid)
+                {
+                    if let Some(path) = process_path(pid) {
+                        if is_legacy(&path, &scan.current) {
+                            scan.ipc_hits.push((ipc, pid));
+                        }
+                    }
+                }
+            }
+        }
+        if scan.hits.is_empty() && scan.ipc_hits.is_empty() {
             return RetireOutcome::empty();
         }
 
@@ -88,6 +115,14 @@ mod imp {
         for (hwnd, pid) in &scan.hits {
             unsafe {
                 PostMessageW(*hwnd, WM_CLOSE, 0, 0);
+            }
+            if !pids.contains(pid) {
+                pids.push(*pid);
+            }
+        }
+        for (hwnd, pid) in &scan.ipc_hits {
+            unsafe {
+                PostMessageW(*hwnd, crate::ipc_host::IPC_QUIT_MESSAGE, 0, 0);
             }
             if !pids.contains(pid) {
                 pids.push(*pid);

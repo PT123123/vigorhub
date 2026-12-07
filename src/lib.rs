@@ -27,6 +27,7 @@ pub mod sync;
 pub mod tray;
 pub mod ui;
 pub mod widget;
+pub mod ipc_host;
 pub mod widget_host;
 pub mod widget_layout;
 #[cfg(target_os = "windows")]

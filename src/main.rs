@@ -33,6 +33,12 @@ fn main() {
     // 版本化部署每次换目录，旧 exe 从不被覆盖。先请仍在运行的旧实例走正常退出
     // 链路（释放托盘 / 端口 / 后台线程 / state.json），再读状态、开窗口，避免
     // 「跑了新版却还是旧界面」和两个实例抢同一份资源。
+    // 同一 exe 已有实例在跑（含托盘后台模式）：请求它唤出界面后直接退出。
+    // 避免抢托盘/端口/state.json；不同路径的旧版本仍走下面的退役握手升级。
+    if vigorhub::ipc_host::request_show_if_same_exe() {
+        return;
+    }
+
     let outcome = vigorhub::instance::retire_legacy_instances();
 
     // 读回上次落盘的数据（重置连接状态，启动时尚未连上手机）
@@ -91,6 +97,9 @@ fn main() {
     vigorhub::report_push::init(&model);
     // 「已配置」标记必须落盘，否则每次启动都会被当成首次运行。
     let _ = vigorhub::store::save(&model);
+    // 开机自启（Run 键带 --autostart）以「托盘后台」模式启动：**不建主窗口**。
+    // GPUI/wgpu 的窗口内存只在用户真正打开界面时占用；手动双击启动仍直接开窗。
+    let start_headless = std::env::args().any(|a| a == vigorhub::autostart::HEADLESS_ARG);
 
     Application::new()
         .with_assets(vigorhub::ui::assets::Assets)
@@ -108,203 +117,240 @@ fn main() {
             })
             .detach();
 
-            let bounds = Bounds::centered(None, size(px(1200.0), px(800.0)), cx);
-            let mut root_entity: Option<Entity<RootView>> = None;
-            let mut model_entity: Option<Entity<AppModel>> = None;
-            let _ = cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some(vigorhub::WINDOW_TITLE.into()),
+            // 模型实体与窗口解耦：后台同步/托盘在没有窗口时也照常更新它。
+            let model_entity: Entity<AppModel> = cx.new(|_| model.clone());
+            // 当前 UI 根视图（窗口按需创建后才存在）；托盘 Sync 用它触发界面反馈。
+            type RootSlot = std::rc::Rc<std::cell::RefCell<Option<gpui::WeakEntity<RootView>>>>;
+            let root_slot: RootSlot = std::rc::Rc::new(std::cell::RefCell::new(None));
+
+            // 按需建窗（幂等：已有窗口就激活）。开机自启不开窗，
+            // 点托盘「显示」/手动双击启动时才调用。
+            fn open_ui(app: &mut App, model_entity: Entity<AppModel>, root_slot: RootSlot) {
+                if let Some(wh) = app.windows().first().copied() {
+                    let _ = app.update_window(wh, |_, window, _| window.activate_window());
+                    return;
+                }
+                let bounds = Bounds::centered(None, size(px(1200.0), px(800.0)), app);
+                let opened = app.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        titlebar: Some(TitlebarOptions {
+                            title: Some(vigorhub::WINDOW_TITLE.into()),
+                            ..Default::default()
+                        }),
                         ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-                |window, cx| {
-                    window.set_window_title(vigorhub::WINDOW_TITLE);
-                    // 手机地址完全靠 UDP 组播自动发现，界面不再需要手填 IP 输入框。
-                    // AppModel 需包成 Entity 再交给 RootView。
-                    let me = cx.new(|_| model.clone());
-                    let root = cx.new(|cx| RootView::new(me.clone(), cx));
-                    root_entity = Some(root.clone());
-                    model_entity = Some(me);
-                    root
-                },
-            );
-
-            // GPUI 按系统外观画标题栏；强制 DWM 沉浸暗色，避免浅色系统下顶一条亮标题栏。
-            #[cfg(target_os = "windows")]
-            vigorhub::dark_titlebar::force_dark(vigorhub::WINDOW_TITLE);
-
-            // 初始化系统托盘：启动主线程 dispatch 任务接收托盘命令，并创建托盘图标
-            if let Some(root) = root_entity {
-                let root_weak = root.downgrade();
-                // 托盘命令里的「桌面组件开关」要落盘模型；此刻 open_window 已同步返回，
-                // model_entity 必然是 Some，先克隆一份给这个 dispatch 任务。
-                let tray_model = model_entity.clone();
-                cx.spawn(async move |app: &mut AsyncApp| {
-                    let (tx, rx) = async_channel::unbounded::<TrayCommand>();
-                    vigorhub::tray::set_sender(tx);
-                    // 循环接收托盘命令，在主线程安全地操作窗口（AsyncApp 不跨线程）
-                    while let Ok(cmd) = rx.recv().await {
-                        let _ = app.update(|app| match cmd {
-                            TrayCommand::Show => {
-                                if let Some(wh) = app.windows().first().copied() {
-                                    let _ = app.update_window(wh, |_, w, _| w.activate_window());
-                                }
-                            }
-                            TrayCommand::Hide => {
-                                if let Some(wh) = app.windows().first().copied() {
-                                    let _ = app.update_window(wh, |_, w, _| w.minimize_window());
-                                }
-                            }
-                            TrayCommand::Sync => {
-                                if let Some(rv) = root_weak.upgrade() {
-                                    rv.update(app, |view, cx| view.trigger_sync(cx));
-                                }
-                            }
-                            TrayCommand::Widgets(show) => {
-                                // 托盘开关 = 设置页开关：同一处落盘，widget_host
-                                // 拉起 / 回收独立的小组件进程。
-                                if let Some(me) = tray_model.as_ref() {
-                                    let _ = me.update(app, |m, _cx| {
-                                        m.widgets_enabled = show;
-                                        m.log(
-                                            "info",
-                                            format!(
-                                                "桌面组件已{}",
-                                                if show { "显示" } else { "隐藏" }
-                                            ),
-                                        );
-                                        let _ = vigorhub::store::save(m);
-                                    });
-                                }
-                                vigorhub::widget_host::set_enabled(show);
-                            }
-                            TrayCommand::Quit => {
-                                app.quit();
-                            }
-                        });
+                    },
+                    {
+                        let model_for_window = model_entity.clone();
+                        move |window, cx| {
+                            window.set_window_title(vigorhub::WINDOW_TITLE);
+                            let root = cx.new(|cx| RootView::new(model_for_window.clone(), cx));
+                            *root_slot.borrow_mut() = Some(root.downgrade());
+                            root
+                        }
+                    },
+                );
+                match opened {
+                    Ok(_) => {
+                        // GPUI 按系统外观画标题栏；强制 DWM 沉浸暗色。
+                        #[cfg(target_os = "windows")]
+                        vigorhub::dark_titlebar::force_dark(vigorhub::WINDOW_TITLE);
                     }
-                })
-                .detach();
-
-                if let Err(e) = vigorhub::tray::create_tray() {
-                    // 托盘建不出来是用户看得见的故障：写进界面日志
-                    // （主程序是 GUI 程序，没有控制台可打印）。
-                    let msg = format!("托盘图标创建失败：{e}");
-                    if let Some(me) = model_entity.as_ref() {
-                        let _ = me.update(cx, |m, _cx| m.log("warn", msg.clone()));
+                    Err(e) => {
+                        model_entity.update(app, |m, cx| {
+                            m.log("warn", format!("主窗口创建失败：{e}"));
+                            cx.notify();
+                        });
                     }
                 }
-
-                // 桌面小组件（今日碎片 / 昨晚睡眠）：独立进程，这里只负责拉起；
-                // 数据经 state.json 单向传递（主程序落盘 → 组件进程读盘重绘）。
-                // 必须放在 aw 循环之前：那个 async move 闭包会搬走 model.aw_cursors。
-                vigorhub::widget_host::start_if_enabled(&model);
-
-                // 初始化局域网同步：主线程 dispatch 任务接收 LAN 事件，并启动发现 + 伴随服务器
-                let model_entity = model_entity.clone().expect("model entity");
-                let autostart_lan = model.lan_enabled;
-                let preferred_port = if model.lan_port == 0 {
-                    vigorhub::lan::DEFAULT_HTTP_PORT
-                } else {
-                    model.lan_port
-                };
-                let lan_entity = model_entity.clone();
-                cx.spawn(async move |app: &mut AsyncApp| {
-                    let (tx, rx) = async_channel::unbounded::<vigorhub::lan::LanEvent>();
-                    vigorhub::lan::set_sender(tx);
-                    // 发现常驻（轻量 UDP 组播，不占 TCP 端口）；宣告里的端口由服务启动后
-                    // 写入的 ACTIVE_PORT 决定，不需要在这里传固定值。
-                    vigorhub::lan::start_discovery("VigorHub".into());
-                    // 发现 → 自动拉数据：手机一上线就开始同步，不用点按钮、不用填 IP。
-                    vigorhub::lan::start_auto_sync();
-                    if autostart_lan {
-                        // 端口被占用时由程序自动顺延并把真实端口回写模型，不依赖外部脚本。
-                        if let Err(e) = vigorhub::lan::start_server(preferred_port) {
-                            // 服务起不来要看得见：写进界面日志（没有控制台可打印）。
-                            let msg = format!("局域网服务启动失败：{e}");
-                            let _ = app.update(|app| {
-                                lan_entity.update(app, |m, _cx| m.log("warn", msg.clone()));
-                            });
-                        }
-                    }
-                    while let Ok(ev) = rx.recv().await {
-                        let _ = app.update(|app| {
-                            lan_entity.update(app, |m, cx| {
-                                vigorhub::lan::apply_event(m, ev);
-                                let _ = vigorhub::store::save(m);
-                                cx.notify();
-                            });
-                        });
-                    }
-                })
-                .detach();
-
-                // ActivityWatch 使用数据：桌面 aw-server + 手机 AW（adb 端口转发）。
-                // 启动即拉一次，之后每 5 分钟轮询；拉取线程读不到 GPUI 模型，
-                // 先把已持久化的桶游标灌给它，保证增量幂等。
-                let aw_entity = model_entity.clone();
-                cx.spawn(async move |app: &mut AsyncApp| {
-                    let (tx, rx) = async_channel::unbounded::<vigorhub::aw::AwEvent>();
-                    vigorhub::aw::set_sender(tx);
-                    // 先灌入启动时读到的游标，再开轮询
-                    vigorhub::aw::sync_cursors(&model.aw_cursors);
-                    vigorhub::aw::start_polling();
-                    while let Ok(ev) = rx.recv().await {
-                        let _ = app.update(|app| {
-                            aw_entity.update(app, |m, cx| {
-                                vigorhub::aw::apply_event(m, ev);
-                                vigorhub::aw::sync_cursors(&m.aw_cursors);
-                                let _ = vigorhub::store::save(m);
-                                cx.notify();
-                            });
-                        });
-                    }
-                })
-                .detach();
-
-                // 状态报告（默认每 5 天一次）：后台调度线程只判断「到没到点」，
-                // 到点发事件；主线程用最新数据生成报告、弹 Windows 通知、
-                // 再把同一份报告推给手机；投递回执回到主线程落盘。
-                let report_entity = model_entity.clone();
-                cx.spawn(async move |app: &mut AsyncApp| {
-                    let (tx, rx) = async_channel::unbounded::<vigorhub::report_push::ReportEvent>();
-                    vigorhub::report_push::set_sender(tx);
-                    vigorhub::report_push::start_scheduler();
-                    while let Ok(ev) = rx.recv().await {
-                        let _ = app.update(|app| {
-                            report_entity.update(app, |m, cx| {
-                                let changed = match ev {
-                                    vigorhub::report_push::ReportEvent::Due => {
-                                        vigorhub::report_push::handle_due(m)
-                                    }
-                                    vigorhub::report_push::ReportEvent::Retry => {
-                                        vigorhub::report_push::handle_retry(m)
-                                    }
-                                    vigorhub::report_push::ReportEvent::Delivered {
-                                        target,
-                                        ok,
-                                        error,
-                                    } => vigorhub::report_push::handle_delivered(
-                                        m, target, ok, error,
-                                    ),
-                                    // 本机 toast 没弹出来：写进界面日志（程序没有控制台可打印）。
-                                    vigorhub::report_push::ReportEvent::NotifyFailed(msg) => {
-                                        m.log("warn", msg);
-                                        true
-                                    }
-                                };
-                                if changed {
-                                    let _ = vigorhub::store::save(m);
-                                }
-                                cx.notify();
-                            });
-                        });
-                    }
-                })
-                .detach();
             }
+
+            if !start_headless {
+                open_ui(cx, model_entity.clone(), root_slot.clone());
+            }
+
+            // ---- 系统托盘：常驻（无论界面是否打开）----
+            let tray_model = model_entity.clone();
+            let tray_root_slot = root_slot.clone();
+            cx.spawn(async move |app: &mut AsyncApp| {
+                let (tx, rx) = async_channel::unbounded::<TrayCommand>();
+                vigorhub::tray::set_sender(tx);
+                // 循环接收托盘命令，在主线程安全地操作窗口（AsyncApp 不跨线程）
+                while let Ok(cmd) = rx.recv().await {
+                    let _ = app.update(|app| match cmd {
+                        TrayCommand::Show => {
+                            open_ui(app, tray_model.clone(), tray_root_slot.clone());
+                        }
+                        TrayCommand::Hide => {
+                            if let Some(wh) = app.windows().first().copied() {
+                                let _ = app.update_window(wh, |_, window, _| {
+                                    window.minimize_window();
+                                });
+                            }
+                        }
+                        TrayCommand::Sync => {
+                            let root = tray_root_slot
+                                .borrow()
+                                .as_ref()
+                                .and_then(|weak| weak.upgrade());
+                            if let Some(rv) = root {
+                                rv.update(app, |view, cx| view.trigger_sync(cx));
+                            } else {
+                                // 无界面时的「立即同步」：直接拉一轮，结果写进模型；
+                                // 下次打开界面即可看到（界面侧不丢事件）。
+                                vigorhub::aw::pull_now();
+                                let peers = vigorhub::lan::request_pull_all();
+                                let count = peers.len();
+                                tray_model.update(app, |m, cx| {
+                                    if count == 0 {
+                                        m.set_status("正在自动搜索设备…");
+                                        m.log("info", "后台模式：正在等待局域网组播宣告");
+                                    } else {
+                                        m.set_status("正在同步…");
+                                        m.log("info", format!("后台模式：开始拉取 {count} 台设备"));
+                                    }
+                                    let _ = vigorhub::store::save(m);
+                                    cx.notify();
+                                });
+                            }
+                        }
+                        TrayCommand::Widgets(show) => {
+                            // 托盘开关 = 设置页开关：同一处落盘，widget_host
+                            // 拉起 / 回收独立的小组件进程。
+                            tray_model.update(app, |m, cx| {
+                                m.widgets_enabled = show;
+                                m.log(
+                                    "info",
+                                    format!(
+                                        "桌面组件已{}",
+                                        if show { "显示" } else { "隐藏" }
+                                    ),
+                                );
+                                let _ = vigorhub::store::save(m);
+                                cx.notify();
+                            });
+                            vigorhub::widget_host::set_enabled(show);
+                        }
+                        TrayCommand::Quit => {
+                            app.quit();
+                        }
+                    });
+                }
+            })
+            .detach();
+
+            if let Err(e) = vigorhub::tray::create_tray() {
+                // 托盘建不出来是用户看得见的故障：写进界面日志
+                //（主程序是 GUI 程序，没有控制台可打印）。
+                let msg = format!("托盘图标创建失败：{e}");
+                model_entity.update(cx, |m, cx| {
+                    m.log("warn", msg);
+                    cx.notify();
+                });
+            }
+
+            // 隐藏 IPC 宿主：托盘后台模式下，再次双击 exe / 点组件标题时用它
+            // 唤出界面（避免起第二实例）。
+            vigorhub::ipc_host::spawn_host();
+
+            // 桌面小组件（今日碎片 / 昨晚睡眠）：独立进程，这里只负责拉起；
+            // 数据经 state.json 单向传递（主程序落盘 → 组件进程读盘重绘）。
+            vigorhub::widget_host::start_if_enabled(&model);
+
+            // ---- 局域网同步：后台任务与界面解耦，无窗口也运行 ----
+            let autostart_lan = model.lan_enabled;
+            let preferred_port = if model.lan_port == 0 {
+                vigorhub::lan::DEFAULT_HTTP_PORT
+            } else {
+                model.lan_port
+            };
+            let lan_entity = model_entity.clone();
+            cx.spawn(async move |app: &mut AsyncApp| {
+                let (tx, rx) = async_channel::unbounded::<vigorhub::lan::LanEvent>();
+                vigorhub::lan::set_sender(tx);
+                // 发现常驻（轻量 UDP 组播，不占 TCP 端口）；宣告里的端口由服务
+                // 启动后写入的 ACTIVE_PORT 决定，不需要在这里传固定值。
+                vigorhub::lan::start_discovery("VigorHub".into());
+                vigorhub::lan::start_auto_sync();
+                if autostart_lan {
+                    // 端口被占用时由程序自动顺延并把真实端口回写模型，不依赖外部脚本。
+                    if let Err(e) = vigorhub::lan::start_server(preferred_port) {
+                        let msg = format!("局域网服务启动失败：{e}");
+                        let _ = app.update(|app| {
+                            lan_entity.update(app, |m, _cx| m.log("warn", msg.clone()));
+                        });
+                    }
+                }
+                while let Ok(ev) = rx.recv().await {
+                    let _ = app.update(|app| {
+                        lan_entity.update(app, |m, cx| {
+                            vigorhub::lan::apply_event(m, ev);
+                            let _ = vigorhub::store::save(m);
+                            cx.notify();
+                        });
+                    });
+                }
+            })
+            .detach();
+
+            // ---- ActivityWatch 使用数据：无窗口也轮询 ----
+            let aw_entity = model_entity.clone();
+            let aw_cursors = model.aw_cursors.clone();
+            cx.spawn(async move |app: &mut AsyncApp| {
+                let (tx, rx) = async_channel::unbounded::<vigorhub::aw::AwEvent>();
+                vigorhub::aw::set_sender(tx);
+                // 先把启动时读到的桶游标灌给拉取线程，保证增量幂等。
+                vigorhub::aw::sync_cursors(&aw_cursors);
+                vigorhub::aw::start_polling();
+                while let Ok(ev) = rx.recv().await {
+                    let _ = app.update(|app| {
+                        aw_entity.update(app, |m, cx| {
+                            vigorhub::aw::apply_event(m, ev);
+                            vigorhub::aw::sync_cursors(&m.aw_cursors);
+                            let _ = vigorhub::store::save(m);
+                            cx.notify();
+                        });
+                    });
+                }
+            })
+            .detach();
+
+            // ---- 状态报告调度：无窗口也运行 ----
+            let report_entity = model_entity.clone();
+            cx.spawn(async move |app: &mut AsyncApp| {
+                let (tx, rx) = async_channel::unbounded::<vigorhub::report_push::ReportEvent>();
+                vigorhub::report_push::set_sender(tx);
+                vigorhub::report_push::start_scheduler();
+                while let Ok(ev) = rx.recv().await {
+                    let _ = app.update(|app| {
+                        report_entity.update(app, |m, cx| {
+                            let changed = match ev {
+                                vigorhub::report_push::ReportEvent::Due => {
+                                    vigorhub::report_push::handle_due(m)
+                                }
+                                vigorhub::report_push::ReportEvent::Retry => {
+                                    vigorhub::report_push::handle_retry(m)
+                                }
+                                vigorhub::report_push::ReportEvent::Delivered {
+                                    target,
+                                    ok,
+                                    error,
+                                } => vigorhub::report_push::handle_delivered(
+                                    m, target, ok, error,
+                                ),
+                                vigorhub::report_push::ReportEvent::NotifyFailed(msg) => {
+                                    m.log("warn", msg);
+                                    true
+                                }
+                            };
+                            if changed {
+                                let _ = vigorhub::store::save(m);
+                            }
+                            cx.notify();
+                        });
+                    });
+                }
+            })
+            .detach();
         });
 }

@@ -1119,6 +1119,9 @@ mod imp {
             if !hwnd.is_null() {
                 let _ = ShowWindowAsync(hwnd, SW_RESTORE);
                 let _ = SetForegroundWindow(hwnd);
+            } else {
+                // 主程序可能处于「托盘后台」模式（没有窗口）：走 IPC 请求建窗。
+                let _ = crate::ipc_host::request_show();
             }
         }
     }

@@ -12,6 +12,23 @@
 //!
 //! 首次运行**默认开启开机自启**（见 [`needs_default_enable`]）；用户之后在界面上
 //! 显式开关过，就永久尊重该选择，不会在下次启动时悄悄改回去。
+//!
+//! 自启启动带 [`HEADLESS_ARG`]（`--autostart`）：主程序以“托盘后台”模式运行，
+//! **不创建主窗口**（GPUI/wgpu 窗口占内存，用户不常开界面时没必要常驻），
+//! 点托盘「显示」才按需建窗。手动双击启动仍直接打开界面。
+
+/// 开机自启附加参数：后台模式，不建主窗口。
+pub const HEADLESS_ARG: &str = "--autostart";
+
+/// 从 Run 值里解析出 exe 路径（兼容带参数与不带参数的旧写法）。
+fn value_path(value: &str) -> String {
+    let trimmed = value.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or("").to_string()
+    } else {
+        trimmed.split_whitespace().next().unwrap_or("").to_string()
+    }
+}
 
 /// 启动时是否需要默认开启自启。
 ///
@@ -24,11 +41,7 @@ pub fn needs_default_enable(configured: bool, currently_enabled: bool) -> bool {
 /// Run 值是否指向我们自己的产物。更名前后的两个 exe 名都算，这样旧值名 /
 /// 旧 exe 的残留能被安全识别，同时绝不碰别的程序的同名值。
 fn is_our_exe(value: &str) -> bool {
-    let normalized = value
-        .trim()
-        .trim_matches('"')
-        .replace('/', "\\")
-        .to_lowercase();
+    let normalized = value_path(value).replace('/', "\\").to_lowercase();
     ["vigorhub.exe", "health-motion.exe"]
         .iter()
         .any(|name| normalized.ends_with(name))
@@ -54,8 +67,21 @@ mod tests {
         assert!(is_our_exe(r"C:\workshop\vigorhub-0.1.6\vigorhub.exe"));
         assert!(is_our_exe(r"C:\workshop\health-motion-0.1.5\health-motion.exe"));
         assert!(is_our_exe(r#""C:\Users\user\Desktop\vigorhub\target\debug\vigorhub.exe""#));
+        // 开机自启值带 --autostart 参数：路径解析要能穿透参数
+        assert!(is_our_exe(r#""C:\workshop\vigorhub-0.1.6\vigorhub.exe" --autostart"#));
+        assert!(!is_our_exe(r#""C:\other\tool.exe" --autostart"#));
         assert!(!is_our_exe(r"C:\other\tool.exe"));
         assert!(!is_our_exe(""));
+    }
+
+    #[test]
+    fn value_path_strips_quotes_and_args() {
+        assert_eq!(
+            value_path(r#""C:\a b\vigorhub.exe" --autostart"#),
+            r"C:\a b\vigorhub.exe"
+        );
+        assert_eq!(value_path(r"C:\clear\vigorhub.exe --autostart"), r"C:\clear\vigorhub.exe");
+        assert_eq!(value_path(r#""C:\a\vigorhub.exe""#), r"C:\a\vigorhub.exe");
     }
 }
 
@@ -76,6 +102,11 @@ mod imp {
         std::env::current_exe().ok()
     }
 
+    /// 写进 Run 键的值：带引号的 exe 路径 + 后台模式参数。
+    fn run_value(exe: &std::path::Path) -> String {
+        format!("\"{}\" {}", exe.display(), super::HEADLESS_ARG)
+    }
+
     /// 是否已开启开机自启（Run 键下存在本程序条目即视为开启）。
     pub fn is_enabled() -> bool {
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
@@ -85,13 +116,12 @@ mod imp {
         }
     }
 
-    /// 开启开机自启：写入 Run 键，值为 exe 完整路径（带引号，避免路径含空格出错）。
+    /// 开启开机自启：写入 Run 键（exe 路径 + 后台模式参数）。
     pub fn enable() -> Result<()> {
         let exe = exe_path().ok_or_else(|| anyhow::anyhow!("无法获取当前 exe 路径"))?;
-        let path = format!("\"{}\"", exe.display());
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         let (run, _) = hkcu.create_subkey(RUN_PATH)?;
-        run.set_value(VALUE_NAME, &path)?;
+        run.set_value(VALUE_NAME, &run_value(&exe))?;
         Ok(())
     }
 
@@ -127,7 +157,7 @@ mod imp {
             .unwrap_or(false);
         if !has_new {
             let current = exe_path().ok_or_else(|| anyhow::anyhow!("无法获取当前 exe 路径"))?;
-            run.set_value(VALUE_NAME, &format!("\"{}\"", current.display()))?;
+            run.set_value(VALUE_NAME, &run_value(&current))?;
         }
         let _ = run.delete_value(LEGACY_VALUE_NAME);
         Ok(true)
@@ -152,20 +182,24 @@ mod imp {
             Err(_) => return Ok(migrated), // 没开自启，绝不主动创建
         };
 
-        let old = raw.trim().trim_matches('"').to_string();
+        let old = super::value_path(&raw);
         if old.is_empty() {
             return Ok(migrated);
         }
         let normalized = |s: &str| s.replace('/', "\\").to_lowercase();
-        if normalized(&old) == normalized(&current.to_string_lossy()) {
+        let same_exe = normalized(&old) == normalized(&current.to_string_lossy());
+        // 路径已对但缺后台参数（老版本的 Run 值）：补上参数，让下次开机起
+        // 不再弹出主窗口。
+        let has_flag = raw.contains(super::HEADLESS_ARG);
+        if same_exe && has_flag {
             return Ok(migrated);
         }
         // 只动指向本程序 exe 的条目，其它程序的同名值一律不碰。
-        if !super::is_our_exe(&old) {
+        if !super::is_our_exe(&raw) {
             return Ok(migrated);
         }
 
-        let fresh = format!("\"{}\"", current.display());
+        let fresh = run_value(&current);
         run.set_value(VALUE_NAME, &fresh)?;
         Ok(true)
     }
