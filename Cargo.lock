@@ -6369,6 +6369,8 @@ dependencies = [
  "once_cell",
  "rustls",
  "rustls-pki-types",
+ "serde",
+ "serde_json",
  "url",
  "webpki-roots 0.26.11",
 ]
@@ -6508,10 +6510,11 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vigorhub"
-version = "0.1.34"
+version = "0.1.35"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",
+ "encoding_rs",
  "flate2",
  "gpui",
  "serde",

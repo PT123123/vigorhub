@@ -21,10 +21,12 @@ pub mod proc;
 pub mod report;
 pub mod report_push;
 pub mod sources;
+pub mod stocks;
 pub mod store;
 pub mod sync;
 pub mod tray;
 pub mod ui;
+pub mod weather;
 pub mod ipc_host;
 pub mod widget_host;
 

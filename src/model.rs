@@ -355,6 +355,40 @@ pub struct AppModel {
     /// 历史报告，新的在前，最多留 20 份。
     #[serde(default)]
     pub report_history: Vec<crate::report::StatusReport>,
+    // ---- 天气（Open-Meteo 免 key，拉给桌面组件显示）----
+    /// 城市名（中文，geocoding API 解析坐标）。改了它，下次刷新重新解析坐标。
+    #[serde(default = "default_weather_city")]
+    pub weather_city: String,
+    /// 坐标缓存对应的城市名（判断缓存是否还有效）。
+    #[serde(default)]
+    pub weather_geo_city: String,
+    #[serde(default)]
+    pub weather_lat: Option<f64>,
+    #[serde(default)]
+    pub weather_lon: Option<f64>,
+    /// 最近一次成功拉到的天气。随 state.json 落盘，GlassDeck 组件读它重绘。
+    #[serde(default)]
+    pub weather: Option<crate::weather::WeatherNow>,
+    // ---- A 股行情（腾讯 qt.gtimg.cn 免 key，拉给桌面组件显示）----
+    /// 关注列表：腾讯行情代码，如 sh000001（上证指数）、sz399001（深证成指）。
+    #[serde(default = "default_stock_symbols")]
+    pub stock_symbols: Vec<String>,
+    /// 最近一次成功拉到的行情快照。随 state.json 落盘。
+    #[serde(default)]
+    pub stocks: Vec<crate::stocks::StockQuote>,
+}
+
+fn default_weather_city() -> String {
+    "广州市".to_string()
+}
+
+fn default_stock_symbols() -> Vec<String> {
+    vec![
+        "sh000001".to_string(), // 上证指数
+        "sz399001".to_string(), // 深证成指
+        "sz399006".to_string(), // 创业板指
+        "sh000300".to_string(), // 沪深300
+    ]
 }
 
 impl AppModel {
@@ -393,6 +427,13 @@ impl AppModel {
             report_last: None,
             report_pending_delivery: false,
             report_history: Vec::new(),
+            weather_city: default_weather_city(),
+            weather_geo_city: String::new(),
+            weather_lat: None,
+            weather_lon: None,
+            weather: None,
+            stock_symbols: default_stock_symbols(),
+            stocks: Vec::new(),
         }
     }
 

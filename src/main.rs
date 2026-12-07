@@ -112,6 +112,8 @@ fn main() {
                 vigorhub::lan::shutdown();
                 vigorhub::aw::shutdown();
                 vigorhub::report_push::shutdown();
+                vigorhub::weather::shutdown();
+                vigorhub::stocks::shutdown();
                 vigorhub::widget_host::shutdown();
                 vigorhub::tray::remove_tray();
             })
@@ -256,6 +258,42 @@ fn main() {
             // 桌面组件（今日碎片 / 昨晚睡眠）：独立进程，这里只负责拉起；
             // 数据经 state.json 单向传递（主程序落盘 → 组件进程读盘重绘）。
             vigorhub::widget_host::start_if_enabled(&model);
+
+            // ---- 天气 / 行情：桌面组件的另外两块数据源，无窗口也轮询 ----
+            vigorhub::weather::init(&model);
+            vigorhub::stocks::init(&model);
+            let weather_entity = model_entity.clone();
+            cx.spawn(async move |app: &mut AsyncApp| {
+                let (tx, rx) = async_channel::unbounded::<vigorhub::weather::WeatherEvent>();
+                vigorhub::weather::set_sender(tx);
+                vigorhub::weather::start_polling();
+                while let Ok(ev) = rx.recv().await {
+                    let _ = app.update(|app| {
+                        weather_entity.update(app, |m, cx| {
+                            vigorhub::weather::apply_event(m, ev);
+                            let _ = vigorhub::store::save(m);
+                            cx.notify();
+                        });
+                    });
+                }
+            })
+            .detach();
+            let stock_entity = model_entity.clone();
+            cx.spawn(async move |app: &mut AsyncApp| {
+                let (tx, rx) = async_channel::unbounded::<vigorhub::stocks::StockEvent>();
+                vigorhub::stocks::set_sender(tx);
+                vigorhub::stocks::start_polling();
+                while let Ok(ev) = rx.recv().await {
+                    let _ = app.update(|app| {
+                        stock_entity.update(app, |m, cx| {
+                            vigorhub::stocks::apply_event(m, ev);
+                            let _ = vigorhub::store::save(m);
+                            cx.notify();
+                        });
+                    });
+                }
+            })
+            .detach();
 
             // ---- 局域网同步：后台任务与界面解耦，无窗口也运行 ----
             let autostart_lan = model.lan_enabled;

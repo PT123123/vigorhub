@@ -1,6 +1,6 @@
 [package]
 name = "vigorhub"
-version = "0.1.34"
+version = "0.1.35"
 edition = "2021"
 description = "VigorHub - 桌面中转站：把手机上手环应用与 gymbuddy 的数据拉取到电脑"
 default-run = "vigorhub"
@@ -32,10 +32,12 @@ anyhow = "1"
 tray-icon = "0.20"
 async-channel = "2"
 tiny_http = "0.12"
-ureq = "2"
+ureq = { version = "2", features = ["json"] }
 socket2 = "0.5"
 # PNG 编码要 zlib 流；flate2 默认走纯 Rust 后端，不需要 C 工具链。
 flate2 = "1"
+# 腾讯行情接口（qt.gtimg.cn）返回 GBK 编码。
+encoding_rs = "0.8"
 
 [build-dependencies]
 winresource = { version = "0.1", default-features = false }
