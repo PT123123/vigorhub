@@ -27,6 +27,7 @@ pub mod sync;
 pub mod tray;
 pub mod ui;
 pub mod weather;
+pub mod win_window;
 pub mod ipc_host;
 pub mod widget_host;
 

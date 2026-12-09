@@ -20,8 +20,9 @@ pub const IPC_WINDOW_CLASS: &str = "vigorhub_ipc_host";
 /// 唤起界面的自定义消息（WM_APP + 1）。
 pub const IPC_SHOW_MESSAGE: u32 = 0x8001;
 
-/// 请求进程优雅退出的自定义消息（WM_APP + 2）。用于版本升级时退役
-/// 处于「托盘后台模式」的旧实例（它没有可见主窗口，发不了 WM_CLOSE）。
+/// 请求进程优雅退出的自定义消息（WM_APP + 2）。升级握手用：新版本统一发它，
+/// 走托盘「退出」同一条链路；只有没有 IPC 通道的更老版本才回退到 WM_CLOSE
+/// （新版本的 WM_CLOSE 已被定义为「隐藏到托盘」）。
 pub const IPC_QUIT_MESSAGE: u32 = 0x8002;
 
 #[cfg(windows)]
@@ -60,7 +61,13 @@ mod imp {
         }
         if msg == super::IPC_QUIT_MESSAGE {
             // 升级握手：让旧实例走正常退出链路（托盘/端口/子进程都能收干净）。
-            let _ = crate::tray::request(crate::tray::TrayCommand::Quit);
+            // 与 SHOW 一样预留重试：托盘 dispatch 任务可能还没 set_sender。
+            for _ in 0..50 {
+                if crate::tray::request(crate::tray::TrayCommand::Quit) {
+                    return 0;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
             return 0;
         }
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }

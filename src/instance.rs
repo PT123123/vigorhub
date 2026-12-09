@@ -9,15 +9,16 @@
 //! 1. 枚举所有顶层窗口，找出 exe 名为 `vigorhub.exe`（或更名前的
 //!    `health-motion.exe`）、**路径与当前 exe 不同**的进程（即旧版本实例）。
 //!    同路径实例不动，避免误伤用户有意的双开；
-//! 2. 向这些窗口 `PostMessageW(WM_CLOSE)`，让它们走 GPUI 的正常关闭链路
-//!    （窗口销毁 → `on_app_quit` → `lan/aw::shutdown` → 注销托盘），
-//!    而不是 `TerminateProcess` 硬杀，后台线程与状态文件都能干净收尾；
+//! 2. 对带隐藏 IPC 通道（`ipc_host`）的实例发 `IPC_QUIT`，走托盘「退出」同一条
+//!    链路（`app.quit` → `on_app_quit` → `lan/aw::shutdown` → 注销托盘）；
+//!    只有更老的、没有 IPC 通道的实例才发 `WM_CLOSE`——新版本把 `WM_CLOSE`
+//!    定义为「隐藏到托盘」，不能再拿它当退出信号；
 //! 3. 最多等 8 秒确认进程真的退出，超时只警告，绝不硬杀。
 //!
 //! 保留旧 exe 名是为了这次更名本身：桌面此刻可能还开着 `health-motion.exe`，
 //! 新名字的进程启动时必须还能把它请走，否则又变成两个实例抢端口。
-//! 只依赖 Windows 标准消息，所以**旧版本（没有本模块）同样能响应**：WM_CLOSE 对
-//! 任何 GPUI 窗口都有效。非 Windows 平台退化为空实现。
+//! `IPC_QUIT` 与 `WM_CLOSE` 都是 Windows 标准消息/自定义消息，旧版本按自己的
+//! 能力响应：有 IPC 通道的走前者，没有的走后者。非 Windows 平台退化为空实现。
 //!
 //! 主程序是 GUI 子系统（没有控制台），所以退不干净时**不能靠打印告警**——
 //! 告警随返回值交给调用方，由它写进界面日志。
@@ -51,8 +52,8 @@ mod imp {
         PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, FindWindowW, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible,
-        PostMessageW, WM_CLOSE,
+        EnumWindows, GetClassNameW, GetWindowTextLengthW, GetWindowThreadProcessId,
+        IsWindowVisible, PostMessageW, WM_CLOSE,
     };
 
     /// 当前名 + 更名前的旧名，两个都算「我们自己的实例」。
@@ -63,9 +64,9 @@ mod imp {
     struct Scan {
         self_pid: u32,
         current: String,
-        /// 可见主窗口：发 WM_CLOSE（旧版本链路）。
+        /// 可见主窗口：没有 IPC 通道的旧版本走 WM_CLOSE。
         hits: Vec<(HWND, u32)>,
-        /// 托盘后台模式实例的 IPC 隐藏窗口：发 IPC_QUIT（新版本链路）。
+        /// 隐藏 IPC 通道窗口：新版本走 IPC_QUIT（WM_CLOSE 现在只隐藏到托盘）。
         ipc_hits: Vec<(HWND, u32)>,
     }
 
@@ -81,48 +82,33 @@ mod imp {
         };
 
         // EnumWindows 同步回调；指针只在本次调用期间有效，不跨线程。
+        // 可见主窗口与隐藏 IPC 窗口都在这一步按进程归类（IPC 窗口不可见，
+        // 下面按类名单独识别）。
         unsafe {
             EnumWindows(Some(collect), &mut scan as *mut Scan as isize);
-        }
-        // 托盘后台模式的旧实例没有可见主窗口（WM_CLOSE 打不到它），
-        // 通过隐藏 IPC 窗口投递 IPC_QUIT 走正常退出链路。
-        unsafe {
-            let class: Vec<u16> = crate::ipc_host::IPC_WINDOW_CLASS
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let ipc = FindWindowW(class.as_ptr(), std::ptr::null());
-            if !ipc.is_null() {
-                let mut pid = 0u32;
-                GetWindowThreadProcessId(ipc, &mut pid);
-                if pid != 0
-                    && pid != scan.self_pid
-                    && !scan.hits.iter().any(|(_, p)| *p == pid)
-                {
-                    if let Some(path) = process_path(pid) {
-                        if is_legacy(&path, &scan.current) {
-                            scan.ipc_hits.push((ipc, pid));
-                        }
-                    }
-                }
-            }
         }
         if scan.hits.is_empty() && scan.ipc_hits.is_empty() {
             return RetireOutcome::empty();
         }
 
         let mut pids: Vec<u32> = Vec::new();
-        for (hwnd, pid) in &scan.hits {
+        // 新版本优先走 IPC_QUIT（与托盘「退出」同一链路）。同一 pid 有 IPC
+        // 通道时绝不能再发 WM_CLOSE：新版本把它当成「隐藏到托盘」，退不掉。
+        for (hwnd, pid) in &scan.ipc_hits {
             unsafe {
-                PostMessageW(*hwnd, WM_CLOSE, 0, 0);
+                PostMessageW(*hwnd, crate::ipc_host::IPC_QUIT_MESSAGE, 0, 0);
             }
             if !pids.contains(pid) {
                 pids.push(*pid);
             }
         }
-        for (hwnd, pid) in &scan.ipc_hits {
+        // 没有 IPC 通道的更老版本：WM_CLOSE 是唯一能触发退出的标准消息。
+        for (hwnd, pid) in &scan.hits {
+            if scan.ipc_hits.iter().any(|(_, p)| p == pid) {
+                continue;
+            }
             unsafe {
-                PostMessageW(*hwnd, crate::ipc_host::IPC_QUIT_MESSAGE, 0, 0);
+                PostMessageW(*hwnd, WM_CLOSE, 0, 0);
             }
             if !pids.contains(pid) {
                 pids.push(*pid);
@@ -170,6 +156,14 @@ mod imp {
         if pid == 0 || pid == scan.self_pid {
             return 1;
         }
+        // IPC 是隐藏窗口（无 WS_VISIBLE），必须先按类名认出来，否则会被下面
+        // 的可见性过滤挡掉。新版本靠它走 IPC_QUIT 退出。
+        if is_ipc_window(hwnd) {
+            if !scan.ipc_hits.iter().any(|(_, p)| *p == pid) && is_legacy_pid(pid, scan) {
+                scan.ipc_hits.push((hwnd, pid));
+            }
+            return 1;
+        }
         // 只认可见、带标题的主窗口。GPUI 还有一个隐藏的平台消息窗口
         // （无 WS_VISIBLE、无标题），给它发 WM_CLOSE 不会走应用退出链路。
         if unsafe { IsWindowVisible(hwnd) } == 0
@@ -181,12 +175,25 @@ mod imp {
         if scan.hits.iter().any(|(_, p)| *p == pid) {
             return 1;
         }
-        if let Some(path) = process_path(pid) {
-            if is_legacy(&path, &scan.current) {
-                scan.hits.push((hwnd, pid));
-            }
+        if is_legacy_pid(pid, scan) {
+            scan.hits.push((hwnd, pid));
         }
         1 // TRUE：继续枚举
+    }
+
+    fn is_ipc_window(hwnd: HWND) -> bool {
+        let mut buf = [0u16; 128];
+        let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if n <= 0 {
+            return false;
+        }
+        String::from_utf16_lossy(&buf[..n as usize]) == crate::ipc_host::IPC_WINDOW_CLASS
+    }
+
+    fn is_legacy_pid(pid: u32, scan: &Scan) -> bool {
+        process_path(pid)
+            .map(|path| is_legacy(&path, &scan.current))
+            .unwrap_or(false)
     }
 
     /// 读进程 exe 的完整路径。查询失败（进程刚退出 / 权限不足）一律跳过，不猜测。

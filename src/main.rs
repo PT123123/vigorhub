@@ -2,6 +2,8 @@
 //! 把手机上的「手环应用」与「gymbuddy」数据通过 WiFi ADB 拉取到本机，
 //! 存入本地 JSON，并在 GPUI 窗口里展示训练 / 睡眠 / 心率的汇总与图表。
 //! 同时提供系统托盘（显示/隐藏/同步/退出）与开机自启（注册表 Run 键）。
+//! 窗口的 X / Alt+F4 = 隐藏到托盘（进程与后台任务继续运行）；真正退出只走
+//! 托盘菜单「退出」或版本升级握手。
 //!
 //! 桌面组件（今日碎片 / 昨晚睡眠）运行在**独立进程** `glassdeck.exe`
 //! 里（见 `widget_host` 与 `widget`），主程序只负责拉起/回收，不渲染卡片。
@@ -106,8 +108,8 @@ fn main() {
         .run(move |cx: &mut App| {
             bind_keys(cx);
 
-            // 应用退出（窗口关闭或托盘退出）时显式收掉 LAN / AW 线程与端口，
-            // 以及独立的桌面组件进程。
+            // 应用退出（托盘「退出」/升级握手）时显式收掉 LAN / AW 线程与端口，
+            // 以及独立的桌面组件进程。关窗不走这里：X = 隐藏到托盘。
             cx.on_app_quit(|_| async {
                 vigorhub::lan::shutdown();
                 vigorhub::aw::shutdown();
@@ -129,6 +131,9 @@ fn main() {
             // 点托盘「显示」/手动双击启动时才调用。
             fn open_ui(app: &mut App, model_entity: Entity<AppModel>, root_slot: RootSlot) {
                 if let Some(wh) = app.windows().first().copied() {
+                    // 从托盘/再次双击唤回：隐藏的窗口先显示（最小化的顺带还原），
+                    // 再交给 GPUI 激活。
+                    vigorhub::win_window::show_main_window();
                     let _ = app.update_window(wh, |_, window, _| window.activate_window());
                     return;
                 }
@@ -146,6 +151,15 @@ fn main() {
                         let model_for_window = model_entity.clone();
                         move |window, cx| {
                             window.set_window_title(vigorhub::WINDOW_TITLE);
+                            // X / Alt+F4 = 收进托盘：拦下关闭请求并隐藏窗口，
+                            // 进程、托盘、同步与桌面组件继续运行；真正退出只走
+                            // 托盘菜单「退出」（app.quit 不走 WM_CLOSE）。
+                            // 非 Windows 没有对应的隐藏实现，保持默认关窗行为。
+                            #[cfg(target_os = "windows")]
+                            window.on_window_should_close(cx, |_, _| {
+                                vigorhub::win_window::hide_main_window();
+                                false
+                            });
                             let root = cx.new(|cx| RootView::new(model_for_window.clone(), cx));
                             *root_slot.borrow_mut() = Some(root.downgrade());
                             root
@@ -184,11 +198,9 @@ fn main() {
                             open_ui(app, tray_model.clone(), tray_root_slot.clone());
                         }
                         TrayCommand::Hide => {
-                            if let Some(wh) = app.windows().first().copied() {
-                                let _ = app.update_window(wh, |_, window, _| {
-                                    window.minimize_window();
-                                });
-                            }
+                            // 与关窗同一语义：收进托盘（不是最小化到任务栏），
+                            // 托盘「显示窗口」原样唤回。
+                            vigorhub::win_window::hide_main_window();
                         }
                         TrayCommand::Sync => {
                             let root = tray_root_slot
