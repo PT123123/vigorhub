@@ -1,6 +1,6 @@
 [package]
 name = "vigorhub"
-version = "0.1.49"
+version = "0.1.50"
 edition = "2021"
 description = "VigorHub - 桌面中转站：把手机上手环应用与 gymbuddy 的数据拉取到电脑"
 default-run = "vigorhub"
