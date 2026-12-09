@@ -6,11 +6,27 @@
 //! 一次性迁移，用户既不会丢历史数据，回滚到旧构建也还有原文件在。
 
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use anyhow::Result;
 use serde_json::to_string_pretty;
 
 use crate::model::AppModel;
+
+/// 上次成功落盘的内容哈希（FNV-1a 64）。LAN 组播自收等事件会让保存被
+/// 每 2 秒左右调用一次，而内容常常完全相同；重写只会白白刷新 mtime，
+/// 却把监控 state.json 的桌面组件（glassdeck）带进「每 2 秒全量重绘」的
+/// 空转。内容没变就跳过写盘。
+static LAST_SAVED: Mutex<Option<u64>> = Mutex::new(None);
+
+fn content_hash(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
 
 /// 数据目录：`%LOCALAPPDATA%/vigorhub`
 pub fn data_dir() -> PathBuf {
@@ -32,9 +48,17 @@ pub fn state_path() -> PathBuf {
 
 pub fn save(model: &AppModel) -> Result<()> {
     let json = to_string_pretty(model)?;
+    let hash = content_hash(json.as_bytes());
+    {
+        let last = LAST_SAVED.lock().unwrap();
+        if *last == Some(hash) {
+            return Ok(()); // 内容与上次落盘一致：不写盘（见 LAST_SAVED 注释）
+        }
+    }
     std::fs::write(state_path(), json)?;
+    *LAST_SAVED.lock().unwrap() = Some(hash);
     // 桌面组件是独立进程（glassdeck.exe）：它自己监视 state.json 的
-    // mtime/大小并重绘——落盘即通知，不需要主程序把快照再推一遍。
+    // 内容哈希并重绘——落盘即通知，不需要主程序把快照再推一遍。
     Ok(())
 }
 
