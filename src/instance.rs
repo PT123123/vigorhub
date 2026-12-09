@@ -244,15 +244,15 @@ mod imp {
             let cur = norm(r"C:\workshop\vigorhub-0.1.6\vigorhub.exe");
             assert!(!is_legacy(r"C:\workshop\vigorhub-0.1.6\vigorhub.exe", &cur));
             assert!(is_legacy(r"C:\workshop\vigorhub-0.1.5\vigorhub.exe", &cur));
-            assert!(is_legacy(r"C:\Users\user\Desktop\vigorhub\target\debug\vigorhub.exe", &cur));
+            assert!(is_legacy(r"C:\work\vigorhub\target\debug\vigorhub.exe", &cur));
             assert!(!is_legacy(r"C:\workshop\other\tool.exe", &cur));
         }
 
         #[test]
         fn pre_rename_exe_is_still_recognized_as_legacy() {
-            let cur = norm(r"C:\Users\user\Desktop\vigorhub\target\debug\vigorhub.exe");
+            let cur = norm(r"C:\work\vigorhub\target\debug\vigorhub.exe");
             assert!(is_legacy(r"C:\workshop\health-motion-0.1.5\health-motion.exe", &cur));
-            assert!(is_legacy(r"C:\Users\user\Desktop\vigorhub\target\debug\health-motion.exe", &cur));
+            assert!(is_legacy(r"C:\work\vigorhub\target\debug\health-motion.exe", &cur));
         }
 
         #[test]

@@ -66,7 +66,7 @@ mod tests {
     fn our_exe_values_cover_both_names() {
         assert!(is_our_exe(r"C:\workshop\vigorhub-0.1.6\vigorhub.exe"));
         assert!(is_our_exe(r"C:\workshop\health-motion-0.1.5\health-motion.exe"));
-        assert!(is_our_exe(r#""C:\Users\user\Desktop\vigorhub\target\debug\vigorhub.exe""#));
+        assert!(is_our_exe(r#""C:\work\vigorhub\target\debug\vigorhub.exe""#));
         // 开机自启值带 --autostart 参数：路径解析要能穿透参数
         assert!(is_our_exe(r#""C:\workshop\vigorhub-0.1.6\vigorhub.exe" --autostart"#));
         assert!(!is_our_exe(r#""C:\other\tool.exe" --autostart"#));
