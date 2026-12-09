@@ -332,7 +332,7 @@ impl Render for RootView {
                             .flex()
                             .flex_col()
                             .flex_1()
-                            .p(px(28.))
+                            .p(px(theme::PAD_PAGE))
                             .id("content-scroll")
                             .overflow_y_scroll()
                             .when(self.active_tab == Tab::Overview, |d| {
@@ -386,15 +386,15 @@ impl RootView {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(12.))
+            .gap(px(theme::GAP_BASE))
             .px(px(18.))
-            .py(px(20.))
+            .py(px(theme::GAP_LARGE))
             .child(c::icon_tile("icons/logo.svg", theme::MINT, 38.))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(3.))
+                    .gap(px(theme::GAP_BASE))
                     .child(
                         div()
                             .text_size(px(15.))
@@ -409,12 +409,12 @@ impl RootView {
                     ),
             );
 
-        let status_card = div().p(px(14.)).child(
+        let status_card = div().p(px(theme::PAD_ELEMENT)).child(
             c::surface()
                 .flex()
                 .flex_col()
-                .gap(px(11.))
-                .p(px(14.))
+                .gap(px(theme::GAP_BASE))
+                .p(px(theme::GAP_MEDIUM))
                 .child(
                     div()
                         .flex()
@@ -440,7 +440,7 @@ impl RootView {
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(8.))
+                        .gap(px(theme::GAP_BASE))
                         .child(c::dot(online_color, 7.))
                         .child(
                             div()
@@ -475,12 +475,12 @@ impl RootView {
             .bg(rgb(theme::SIDEBAR))
             .child(brand)
             .child(div().px(px(18.)).child(c::divider()))
-            .child(div().px(px(20.)).py(px(12.)).child(c::group_label("数据")))
+            .child(div().px(px(20.)).py(px(theme::GAP_MEDIUM)).child(c::group_label("数据")))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(3.))
+                    .gap(px(theme::GAP_BASE))
                     .px(px(12.))
                     .children(self.tab_button(
                         "icons/overview.svg",
@@ -513,12 +513,12 @@ impl RootView {
                         cx.listener(Self::show_usage),
                     )),
             )
-            .child(div().px(px(20.)).py(px(12.)).child(c::group_label("推送")))
+            .child(div().px(px(20.)).py(px(theme::GAP_MEDIUM)).child(c::group_label("推送")))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(3.))
+                    .gap(px(theme::GAP_BASE))
                     .px(px(12.))
                     .children(self.tab_button(
                         "icons/report.svg",
@@ -527,12 +527,12 @@ impl RootView {
                         cx.listener(Self::show_report),
                     )),
             )
-            .child(div().px(px(20.)).pt(px(20.)).pb(px(8.)).child(c::group_label("连接")))
+            .child(div().px(px(20.)).pt(px(theme::GAP_LARGE)).pb(px(theme::GAP_MEDIUM)).child(c::group_label("连接")))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(3.))
+                    .gap(px(theme::GAP_BASE))
                     .px(px(12.))
                     .children(self.tab_button(
                         "icons/lan.svg",
@@ -547,12 +547,12 @@ impl RootView {
                         cx.listener(Self::show_log),
                     )),
             )
-            .child(div().px(px(20.)).pt(px(20.)).pb(px(8.)).child(c::group_label("系统")))
+            .child(div().px(px(20.)).pt(px(theme::GAP_LARGE)).pb(px(theme::GAP_MEDIUM)).child(c::group_label("系统")))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(3.))
+                    .gap(px(theme::GAP_BASE))
                     .px(px(12.))
                     .children(self.tab_button(
                         "icons/settings.svg",
@@ -593,7 +593,7 @@ impl RootView {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(10.))
+            .gap(px(theme::GAP_BASE))
             .px(px(12.))
             .py(px(10.))
             .rounded(px(10.))
@@ -660,7 +660,7 @@ impl RootView {
             .flex_row()
             .items_center()
             .justify_between()
-            .gap(px(16.))
+            .gap(px(theme::GAP_MEDIUM))
             .h(px(76.))
             .px(px(28.))
             .bg(rgb(theme::TOPBAR))
@@ -680,7 +680,7 @@ impl RootView {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(8.))
+                            .gap(px(theme::GAP_BASE))
                             .child(c::dot(dot_color, 7.))
                             .child(
                                 div()
@@ -695,7 +695,7 @@ impl RootView {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(12.))
+                    .gap(px(theme::GAP_BASE))
                     .child(self.toggle_control(
                         "auto-sync",
                         "自动同步",
@@ -800,7 +800,7 @@ impl RootView {
         div()
             .flex()
             .flex_col()
-            .gap(px(20.))
+            .gap(px(theme::GAP_LARGE))
             .child(c::page_header(
                 "数据图表",
                 "五种视角看同一份数据 · 可选 7 / 14 / 30 天或全部范围",
@@ -811,7 +811,7 @@ impl RootView {
                     .flex_row()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(12.))
+                    .gap(px(theme::GAP_BASE))
                     .child(
                         div()
                             .text_size(px(11.))
@@ -920,7 +920,7 @@ impl RootView {
                 .flex()
                 .flex_row()
                 .flex_wrap()
-                .gap(px(14.))
+                .gap(px(theme::GAP_MEDIUM))
                 .children(sleep_tiles)
         };
 
@@ -1043,14 +1043,14 @@ impl RootView {
                 .flex()
                 .flex_row()
                 .flex_wrap()
-                .gap(px(10.))
+                .gap(px(theme::GAP_BASE))
                 .children(last_rows)
         };
 
         div()
             .flex()
             .flex_col()
-            .gap(px(20.))
+            .gap(px(theme::GAP_LARGE))
             .child(c::page_header("概览", ""))
             .child(c::eyebrow("睡眠"))
             .child(c::surface().p(px(18.)).child(sleep_body))
@@ -1110,7 +1110,7 @@ impl RootView {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(6.))
+                .gap(px(theme::GAP_BASE))
                 .child(c::table_header(HEADER))
                 .child(c::table_body(rows))
         };
@@ -1156,7 +1156,7 @@ impl RootView {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(6.))
+                .gap(px(theme::GAP_BASE))
                 .child(c::table_header(HEADER))
                 .child(c::table_body(rows))
         };
@@ -1164,7 +1164,7 @@ impl RootView {
         div()
             .flex()
             .flex_col()
-            .gap(px(20.))
+            .gap(px(theme::GAP_LARGE))
             .child(c::page_header(
                 "训练记录",
                 "动作 / 部位 / 组数与重量 · 按最近同步时间倒序",
@@ -1174,7 +1174,7 @@ impl RootView {
                     .flex()
                     .flex_row()
                     .flex_wrap()
-                    .gap(px(14.))
+                    .gap(px(theme::GAP_MEDIUM))
                     .child(stat_card("训练记录", m.records.len() as f32, rgb(theme::ACCENT)))
                     .child(stat_card("训练笔记", m.notes.len() as f32, rgb(theme::PURPLE)))
                     .child(stat_card("HIIT", m.hiit_sessions.len() as f32, rgb(theme::ORANGE)))
@@ -1223,7 +1223,7 @@ impl RootView {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(14.))
+            .gap(px(theme::GAP_MEDIUM))
             .p(px(16.))
             .child(c::icon_tile("icons/band.svg", theme::MINT, 44.))
             .child(
@@ -1262,7 +1262,7 @@ impl RootView {
         div()
             .flex()
             .flex_col()
-            .gap(px(20.))
+            .gap(px(theme::GAP_LARGE))
             .child(c::page_header(
                 "手环数据",
                 "睡眠分期 / 心率样本 / 手环与手机闪光灯测量记录",
@@ -1273,7 +1273,7 @@ impl RootView {
                     .flex()
                     .flex_row()
                     .flex_wrap()
-                    .gap(px(14.))
+                    .gap(px(theme::GAP_MEDIUM))
                     .children(sleep_cards),
             )
             .child(
@@ -1281,7 +1281,7 @@ impl RootView {
                     .flex()
                     .flex_row()
                     .flex_wrap()
-                    .gap(px(14.))
+                    .gap(px(theme::GAP_MEDIUM))
                     .child(stat_card("心率样本", m.hr_samples.len() as f32, rgb(theme::ORANGE)))
                     .child(stat_card("最高心率", max_hr as f32, rgb(theme::RED)))
                     .child(stat_card("最低心率", min_hr as f32, rgb(theme::ACCENT)))
@@ -1333,7 +1333,7 @@ impl RootView {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(6.))
+                .gap(px(theme::GAP_BASE))
                 .child(c::table_header(HEADER))
                 .child(c::table_body(rows))
         };
@@ -1398,7 +1398,7 @@ impl RootView {
         div()
             .flex()
             .flex_col()
-            .gap(px(20.))
+            .gap(px(theme::GAP_LARGE))
             .child(c::page_header(
                 "使用数据",
                 "来自 ActivityWatch · 时长已用 AFK 记录裁剪，只算「人真正在用」的时间",
@@ -1408,7 +1408,7 @@ impl RootView {
                     .flex()
                     .flex_row()
                     .flex_wrap()
-                    .gap(px(14.))
+                    .gap(px(theme::GAP_MEDIUM))
                     .child(stat_card_text(
                         "今日使用",
                         AppUsage::duration_label(today_sec),
@@ -1569,7 +1569,7 @@ impl RootView {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(16.))
+            .gap(px(theme::GAP_MEDIUM))
             .p(px(18.))
             .child(c::icon_tile(
                 "icons/report.svg",
@@ -1615,7 +1615,7 @@ impl RootView {
             .flex_row()
             .flex_wrap()
             .items_center()
-            .gap(px(12.))
+            .gap(px(theme::GAP_BASE))
             .p(px(16.))
             .child(
                 div()
@@ -1709,7 +1709,7 @@ impl RootView {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(10.))
+                    .gap(px(theme::GAP_BASE))
                     .child(
                         div()
                             .text_size(px(16.))
@@ -1756,7 +1756,7 @@ impl RootView {
         div()
             .flex()
             .flex_col()
-            .gap(px(20.))
+            .gap(px(theme::GAP_LARGE))
             .child(c::page_header(
                 "状态报告",
                 "每隔几天把「最近状态」推一次 · 电脑弹通知，手机也弹一条",
@@ -1768,7 +1768,7 @@ impl RootView {
                     .flex_row()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(12.))
+                    .gap(px(theme::GAP_BASE))
                     .child(
                         div()
                             .text_size(px(11.))
@@ -1805,7 +1805,7 @@ impl RootView {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(16.))
+            .gap(px(theme::GAP_MEDIUM))
             .p(px(18.))
             .child(c::icon_tile(
                 icon,
@@ -1873,7 +1873,7 @@ impl RootView {
         div()
             .flex()
             .flex_col()
-            .gap(px(20.))
+            .gap(px(theme::GAP_LARGE))
             .child(c::page_header(
                 "设置",
                 "所有后台能力都可以单独关掉 · 关闭后重启也保持关闭",
@@ -1907,7 +1907,7 @@ impl RootView {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(16.))
+                    .gap(px(theme::GAP_MEDIUM))
                     .p(px(18.))
                     .child(c::icon_tile(
                         "icons/lan.svg",
@@ -1983,7 +1983,7 @@ impl RootView {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(16.))
+            .gap(px(theme::GAP_MEDIUM))
             .p(px(18.))
             .child(c::icon_tile("icons/lan.svg", status_color, 46.))
             .child(
@@ -2021,7 +2021,7 @@ impl RootView {
         let hints = c::surface()
             .flex()
             .flex_col()
-            .gap(px(12.))
+            .gap(px(theme::GAP_BASE))
             .p(px(18.))
             .child(c::eyebrow("怎么连上"))
             .child(
@@ -2035,7 +2035,7 @@ impl RootView {
                     .flex()
                     .flex_row()
                     .flex_wrap()
-                    .gap(px(8.))
+                    .gap(px(theme::GAP_BASE))
                     .child(c::pill("同一 WiFi / 子网", theme::ACCENT, true))
                     .child(c::pill("手机端为 LAN 模式", theme::PURPLE, true))
                     .child(c::pill("防火墙放行入站", theme::ORANGE, true)),
@@ -2051,7 +2051,7 @@ impl RootView {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(12.))
+                    .gap(px(theme::GAP_BASE))
                     .px(px(14.))
                     .py(px(12.))
                     .rounded(px(10.))
@@ -2062,7 +2062,7 @@ impl RootView {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(3.))
+                            .gap(px(theme::GAP_BASE))
                             .w(px(150.))
                             .child(
                                 div()
@@ -2108,7 +2108,7 @@ impl RootView {
         div()
             .flex()
             .flex_col()
-            .gap(px(20.))
+            .gap(px(theme::GAP_LARGE))
             .child(c::page_header(
                 "局域网同步",
                 "UDP 组播自动发现 + HTTP 伴随服务 · 全程点对点，不经过任何服务器",
@@ -2141,7 +2141,7 @@ impl RootView {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(12.))
+                    .gap(px(theme::GAP_BASE))
                     .px(px(12.))
                     .py(px(9.))
                     .rounded(px(9.))
@@ -2181,7 +2181,7 @@ impl RootView {
         div()
             .flex()
             .flex_col()
-            .gap(px(20.))
+            .gap(px(theme::GAP_LARGE))
             .child(c::page_header(
                 "同步日志",
                 "发现 / 拉取 / 推送 / 服务状态 · 最新事件在最上方",

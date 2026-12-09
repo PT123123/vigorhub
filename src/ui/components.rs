@@ -53,6 +53,7 @@ pub fn surface() -> Div {
         .rounded(px(t::R_CARD))
         .border_1()
         .border_color(rgb(t::STROKE))
+        .p(px(t::GAP_BASE))
 }
 
 /// 一条极淡的分隔线。
@@ -113,7 +114,7 @@ pub fn page_header(title: &str, description: &str) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap(px(6.))
+        .gap(px(t::GAP_BASE))
         .child(eyebrow("VIGORHUB / 健康数据台"))
         .child(
             div()
@@ -141,13 +142,13 @@ pub fn panel(title: &str, hint: impl Into<SharedString>, body: impl IntoElement)
         .flex_row()
         .items_center()
         .justify_between()
-        .gap(px(12.))
+        .gap(px(t::GAP_BASE))
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(9.))
+                .gap(px(t::GAP_BASE))
                 .child(dot(t::MINT, 6.))
                 .child(
                     div()
@@ -169,7 +170,7 @@ pub fn panel(title: &str, hint: impl Into<SharedString>, body: impl IntoElement)
     surface()
         .flex()
         .flex_col()
-        .gap(px(16.))
+        .gap(px(t::GAP_MEDIUM))
         .p(px(t::PAD_CARD))
         .child(head)
         .child(divider())
@@ -182,8 +183,8 @@ pub fn empty_state(title: &str, hint: &str) -> Div {
         .flex()
         .flex_col()
         .items_center()
-        .gap(px(8.))
-        .py(px(30.))
+        .gap(px(t::GAP_BASE))
+        .py(px(t::GAP_LARGE))
         .child(
             div()
                 .flex()
@@ -191,7 +192,7 @@ pub fn empty_state(title: &str, hint: &str) -> Div {
                 .justify_center()
                 .w(px(40.))
                 .h(px(40.))
-                .rounded(px(20.))
+                .rounded(px(t::R_PILL))
                 .bg(tint(t::MINT, 0.09))
                 .child(dot(t::MINT, 9.)),
         )
@@ -260,16 +261,16 @@ pub fn kpi(label: &str, value: impl Into<SharedString>, color: Rgba) -> Div {
     surface()
         .flex()
         .flex_col()
-        .gap(px(14.))
+        .gap(px(t::GAP_MEDIUM))
         .w(px(176.))
         .min_w(px(176.))
-        .p(px(16.))
+        .p(px(t::PAD_ELEMENT))
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(8.))
+                .gap(px(t::GAP_BASE))
                 .child(dot_rgba(color, 7.))
                 .child(
                     div()
@@ -311,7 +312,7 @@ pub fn primary_button(label: impl Into<SharedString>) -> Div {
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(8.))
+        .gap(px(t::GAP_BASE))
         .px(px(16.))
         .h(px(36.))
         .rounded(px(t::R_CONTROL))
@@ -330,7 +331,7 @@ pub fn ghost_button(label: impl Into<SharedString>) -> Div {
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(8.))
+        .gap(px(t::GAP_BASE))
         .px(px(14.))
         .h(px(34.))
         .rounded(px(t::R_CONTROL))
@@ -424,7 +425,7 @@ pub fn table_header(cols: &[(f32, &str)]) -> Div {
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(10.))
+        .gap(px(t::GAP_BASE))
         .px(px(12.))
         .py(px(8.))
         .children(cols.iter().map(|(w, label)| {
@@ -444,7 +445,7 @@ pub fn table_row(cols: Vec<(f32, String)>, lead: Option<u32>) -> Div {
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(10.))
+        .gap(px(t::GAP_BASE))
         .px(px(12.))
         .py(px(10.))
         .rounded(px(t::R_CONTROL))
@@ -472,5 +473,5 @@ pub fn table_row(cols: Vec<(f32, String)>, lead: Option<u32>) -> Div {
 
 /// 表格容器：行之间留细缝，不再每行一个硬边框。
 pub fn table_body(rows: Vec<Div>) -> Div {
-    div().flex().flex_col().gap(px(4.)).children(rows)
+    div().flex().flex_col().gap(px(t::GAP_BASE)).children(rows)
 }

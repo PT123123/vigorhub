@@ -231,7 +231,7 @@ fn view_title(view: DashboardView, range: Range) -> Div {
         .flex_row()
         .items_center()
         .flex_wrap()
-        .gap(px(10.))
+        .gap(px(theme::GAP_BASE))
         .child(c::pill(
             format!("{} 视图", view.label()),
             theme::ACCENT,
@@ -250,7 +250,7 @@ fn view_title(view: DashboardView, range: Range) -> Div {
 }
 
 fn kpi_row(cards: Vec<Div>) -> Div {
-    div().flex().flex_row().flex_wrap().gap(px(14.)).children(cards)
+    div().flex().flex_row().flex_wrap().gap(px(theme::GAP_MEDIUM)).children(cards)
 }
 
 fn render_summary(m: &AppModel, range: Range) -> Div {
@@ -300,7 +300,7 @@ fn render_summary(m: &AppModel, range: Range) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap(px(16.))
+        .gap(px(theme::GAP_LARGE))
         .child(view_title(DashboardView::Summary, range))
         .child(kpi_row(cards))
         .child(section(
@@ -350,7 +350,7 @@ fn render_trends(m: &AppModel, range: Range) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap(px(16.))
+        .gap(px(theme::GAP_LARGE))
         .child(view_title(DashboardView::Trends, range))
         .child(section(
             "训练次数趋势（次 / 天）",
@@ -447,7 +447,7 @@ fn render_distribution(m: &AppModel) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap(px(16.))
+        .gap(px(theme::GAP_LARGE))
         .child(view_title(DashboardView::Distribution, Range::All))
         .child(section("睡眠阶段占比（累计小时）", stage))
         .child(section("心率区间分布（样本数）", bars(&hr_buckets(m), theme::ORANGE)))
@@ -488,7 +488,7 @@ fn render_calendar(m: &AppModel, range: Range) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap(px(16.))
+        .gap(px(theme::GAP_LARGE))
         .child(view_title(DashboardView::Calendar, range))
         .child(kpi_row(vec![
             stat_card("有训练的天", train_active as f32, rgb(theme::ACCENT)),
@@ -624,7 +624,7 @@ fn render_details(m: &AppModel, range: Range) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap(px(16.))
+        .gap(px(theme::GAP_LARGE))
         .child(view_title(DashboardView::Details, range))
         .child(section(
             "每晚睡眠 · 时长 / 起止时刻 / 阶段",

@@ -103,3 +103,13 @@ pub const R_CARD: f32 = 16.0;
 pub const R_CONTROL: f32 = 10.0;
 pub const R_PILL: f32 = 999.0;
 pub const PAD_CARD: f32 = 20.0;
+/// 通用元素内边距，用于避免内容靠近容器边缘
+pub const PAD_ELEMENT: f32 = 12.0;
+/// 组件间基础间距
+pub const GAP_BASE: f32 = 8.0;
+/// 中等间距，用于卡片/板块之间的间隔
+pub const GAP_MEDIUM: f32 = 16.0;
+/// 较大间距，用于主要版块之间的间隔
+pub const GAP_LARGE: f32 = 24.0;
+/// 边距，用于页面内容与窗口边缘的间隔
+pub const PAD_PAGE: f32 = 28.0;
