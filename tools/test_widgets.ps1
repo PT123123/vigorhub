@@ -1,8 +1,8 @@
 # VigorHub desktop widgets - acceptance test script.
 #
 # Verifies, against a RUNNING vigorhub (dev or deployed):
-#   1. two processes exist (vigorhub.exe + vigorhub-widget.exe)
-#   2. two widget windows exist, correct sizes, visible
+#   1. two processes exist (vigorhub.exe + glassdeck.exe)
+#   2. fragment/sleep widget windows exist, correct sizes, visible
 #   3. cards can be moved to a bare desktop area (no Rainmeter/topmost clutter)
 #   4. real mouse drag moves the card by the expected delta and persists position
 #   5. real Win+D hotkey (keybd_event) leaves card position unchanged & visible,
@@ -40,6 +40,9 @@ public class WT {
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int dx, int dy, uint data, IntPtr extra);
     [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, IntPtr extra);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    // Cards can sit on monitors with different scaling; compare the card's
+    // 96dpi logical size so 360x280 still passes at 200% (720x560 physical).
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
     // Desktop widgets must NOT be owner-coupled to Progman: an owned window is
     // raised along with its owner on focus transitions, which shows up as the
@@ -59,7 +62,7 @@ public class WT {
         }, IntPtr.Zero);
         return found;
     }
-    // Must use the SAME DPI coordinate space as vigorhub-widget.exe (its
+    // Must use the SAME DPI coordinate space as glassdeck.exe (its
     // manifest declares PerMonitorV2). An unaware reader gets DWM-virtualized
     // rects and no longer matches the widget's persisted physical positions
     // (observed: -2500,650 read back as -1800,1300).
@@ -70,7 +73,7 @@ public class WT {
         EnumWindows((h, l) => {
             var sb = new StringBuilder(64);
             GetClassName(h, sb, 64);
-            if (sb.ToString() == "vigorhub_widget2") list.Add(h);
+            if (sb.ToString() == "glassdeck_card") list.Add(h);
             return true;
         }, IntPtr.Zero);
         return list;
@@ -130,7 +133,7 @@ Write-Output ("dpi-aware(PMv2): " + $dpiOk)
 
 # ---- 1. processes -----------------------------------------------------------
 $main = Get-Process vigorhub -ErrorAction SilentlyContinue | Select-Object -First 1
-$wid = Get-Process vigorhub-widget -ErrorAction SilentlyContinue | Select-Object -First 1
+$wid = Get-Process glassdeck -ErrorAction SilentlyContinue | Select-Object -First 1
 Check "main process running" ($null -ne $main) ("pid=" + $(if ($main) { $main.Id } else { "-" }))
 Check "widget process running (split)" ($null -ne $wid) ("pid=" + $(if ($wid) { $wid.Id } else { "-" }))
 if (-not $main -or -not $wid) {
@@ -140,19 +143,31 @@ if (-not $main -or -not $wid) {
 
 # ---- 2. windows -------------------------------------------------------------
 $ws = [WT]::Widgets()
-Check "exactly 2 widget windows" ($ws.Count -eq 2) ("count=" + $ws.Count)
-if ($ws.Count -ne 2) { Write-Output "ABORT: widget windows missing."; exit 1 }
+Check "glassdeck card windows present" ($ws.Count -ge 2) ("count=" + $ws.Count)
+if ($ws.Count -lt 2) { Write-Output "ABORT: widget windows missing."; exit 1 }
 
 $rects = @()
 foreach ($h in $ws) {
     $r = [WT]::Rect($h)
-    $rects += @{ H = $h; L = $r.left; T = $r.top; W = ($r.right - $r.left); HH = ($r.bottom - $r.top); Vis = [WT]::IsWindowVisible($h) }
+    $dpi = [Math]::Max(1, [int][WT]::GetDpiForWindow($h))
+    $rects += @{
+        H = $h; L = $r.left; T = $r.top; W = ($r.right - $r.left); HH = ($r.bottom - $r.top)
+        LW = [int][Math]::Round(($r.right - $r.left) * 96.0 / $dpi)
+        LH = [int][Math]::Round(($r.bottom - $r.top) * 96.0 / $dpi)
+        Vis = [WT]::IsWindowVisible($h)
+    }
 }
-$rects = $rects | Sort-Object { $_.W }
-$frag = $rects[0]   # 220 wide
-$sleep = $rects[1]  # 360 wide
-Check "fragment card 220x212" (($frag.W -eq 220) -and ($frag.HH -eq 212)) ("got " + $frag.W + "x" + $frag.HH)
-Check "sleep card 360x280" (($sleep.W -eq 360) -and ($sleep.HH -eq 280)) ("got " + $sleep.W + "x" + $sleep.HH)
+Write-Output ("INFO  card rects (96dpi logical / physical @ pos): " + (($rects | ForEach-Object { "$($_.LW)x$($_.LH)/$($_.W)x$($_.HH)@$($_.L),$($_.T)" }) -join "  "))
+# 按尺寸认卡而不是按窗口顺序：注册表还有天气/行情/歌词卡，用户可能开着。
+$frag = $null
+$sleep = $null
+foreach ($r in $rects) {
+    if ($null -eq $frag -and $r.LW -eq 155 -and $r.LH -eq 212) { $frag = $r }
+    if ($null -eq $sleep -and $r.LW -eq 360 -and $r.LH -eq 280) { $sleep = $r }
+}
+Check "fragment card 155x212" ($null -ne $frag) ("found=" + ($null -ne $frag) + " of " + $ws.Count + " cards")
+Check "sleep card 360x280" ($null -ne $sleep) ("found=" + ($null -ne $sleep) + " of " + $ws.Count + " cards")
+if (-not $frag -or -not $sleep) { Write-Output "ABORT: fragment/sleep card not found."; exit 1 }
 Check "both windows visible" ($frag.Vis -and $sleep.Vis) ("frag=" + $frag.Vis + " sleep=" + $sleep.Vis)
 $ownerFree = ([WT]::Owner($frag.H) -eq [IntPtr]::Zero) -and ([WT]::Owner($sleep.H) -eq [IntPtr]::Zero)
 Check "cards are not owner-coupled to the desktop" $ownerFree "owned window = focus-transition flash"
@@ -198,10 +213,10 @@ $clsAtTitle = ""
 for ($i = 0; $i -lt 10; $i++) {
     Start-Sleep -Milliseconds 400
     $clsAtTitle = [WT]::ClassAt($testFragX + 14, $testFragY + 12)
-    if ($clsAtTitle -eq "vigorhub_widget2") { break }
+    if ($clsAtTitle -eq "glassdeck_card") { break }
 }
-Check "card area is clickable (nothing on top)" ($clsAtTitle -eq "vigorhub_widget2") ("top=" + $clsAtTitle)
-if ($clsAtTitle -ne "vigorhub_widget2") {
+Check "card area is clickable (nothing on top)" ($clsAtTitle -eq "glassdeck_card") ("top=" + $clsAtTitle)
+if ($clsAtTitle -ne "glassdeck_card") {
     Write-Output "ABORT: card covered by another window - drag test cannot run."
     exit 1
 }
@@ -283,12 +298,12 @@ for ($attempt = 1; $attempt -le 2; $attempt++) {
         if ($shellClasses -contains $lastHit) { $shellSamples++ }
         Start-Sleep -Milliseconds 20
     }
-    if ($lastHit -eq "vigorhub_widget2") { break }
+    if ($lastHit -eq "glassdeck_card") { break }
     Start-Sleep -Milliseconds 900   # let the toggle settle before retrying
 }
 Check "desktop layer covers card only briefly during Win+D" ($shellSamples -le 6) ("shellSamples=" + $shellSamples + " (<=120ms; shell animation frame)")
 if ($normalized) {
-    Check "card hit-testable after Win+D transition" ($lastHit -eq "vigorhub_widget2") ("hit=" + $lastHit + " attempts=" + $attempts)
+    Check "card hit-testable after Win+D transition" ($lastHit -eq "glassdeck_card") ("hit=" + $lastHit + " attempts=" + $attempts)
 } else {
     [Console]::WriteLine("SKIP  card hit-testable (main window not found for state normalization)")
 }
