@@ -282,7 +282,7 @@ impl Peer {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AppModel {
     // ---- 配置 ----
-    pub phone_ip: String,        // 手机 WiFi 调试地址，如 192.0.2.20
+    pub phone_ip: String,        // 手机 WiFi 调试地址，如 192.0.2.20（文档示例网段）
     pub adb_path: String,        // 检测到的 adb 可执行文件路径
     #[serde(default)]
     pub auto_start: bool,        // 是否开机自启（写入 Windows 注册表 Run 键）
