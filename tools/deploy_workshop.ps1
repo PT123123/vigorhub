@@ -426,3 +426,21 @@ if ($null -eq $subsystem) {
 
 # 开机自启路径校正由程序启动时自己完成（src/autostart.rs::refresh_if_stale），
 # 这个脚本不碰注册表。
+
+# 登记到 lanrepo 的电脑端软件目录（失败只警告，不影响部署）。
+# 主程序用 --process vigorhub.exe 明确运行进程；glassdeck 是随包部署的独立
+# 进程（由 vigorhub 用 --state/--host 拉起），所以单独登记、只认 glassdeck.exe，
+# 并加 --no-start：它不能脱离宿主单独启动。
+$lanrepoCmd = Get-Command lanrepo -CommandType Application -ErrorAction SilentlyContinue
+if ($lanrepoCmd) {
+    & $lanrepoCmd.Source register vigorhub --name "VigorHub" --dir $target --exe $destExe --version $version --source $Root --process vigorhub.exe
+    if ($LASTEXITCODE -ne 0) { Write-Host "[warn] lanrepo 登记 vigorhub 失败（不影响部署）" }
+
+    $widgetExe = Join-Path $target $WidgetExeName
+    if (Test-Path -LiteralPath $widgetExe) {
+        & $lanrepoCmd.Source register glassdeck --name "GlassDeck" --dir $target --exe $widgetExe --version $version --source (Join-Path (Split-Path -Parent $Root) "glassdeck") --process glassdeck.exe --no-start
+        if ($LASTEXITCODE -ne 0) { Write-Host "[warn] lanrepo 登记 glassdeck 失败（不影响部署）" }
+    }
+} else {
+    Write-Host "[warn] PATH 里没有 lanrepo，跳过电脑端软件目录登记"
+}
