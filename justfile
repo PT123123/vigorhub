@@ -32,6 +32,9 @@ build:
 widget-exe:
     cargo build --quiet --manifest-path ../glassdeck/Cargo.toml
     cargo build --quiet --release --manifest-path ../glassdeck/Cargo.toml
+    # 干净检出时 target/release 还不存在（release 构建在 deploy 里才跑），
+    # 直接 cp 会报 "No such file or directory"。
+    mkdir -p target/debug target/release
     cp -f ../glassdeck/target/debug/glassdeck.exe target/debug/glassdeck.exe
     cp -f ../glassdeck/target/release/glassdeck.exe target/release/glassdeck.exe
 

@@ -91,7 +91,9 @@ function Get-PackageVersionSpan([string]$text) {
 
         必须限定在 [package] 段内：Cargo.toml 的依赖项也带 version 字段，全局搜会抓错地方。
     #>
-    $section = [regex]::Match($text, '(?ms)^\[package\][ \t]*$(.*?)(?=^\[|\z)')
+    # 兼容 CRLF：`[ \t]*$` 在 .NET 多行模式下不会吞掉 `\r`，Windows 检出的
+    # Cargo.toml 会因此匹配失败。显式吃掉 `\r?\n` 再进 body。
+    $section = [regex]::Match($text, '(?ms)^\[package\][ \t]*\r?\n(.*?)(?=^\[|\z)')
     if (-not $section.Success) { throw "Cargo.toml 里找不到 [package] 段" }
 
     $body = $section.Groups[1].Value
