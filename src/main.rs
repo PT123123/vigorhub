@@ -116,6 +116,7 @@ fn main() {
                 vigorhub::report_push::shutdown();
                 vigorhub::weather::shutdown();
                 vigorhub::stocks::shutdown();
+                vigorhub::clash::shutdown();
                 vigorhub::widget_host::shutdown();
                 vigorhub::tray::remove_tray();
             })
@@ -299,6 +300,27 @@ fn main() {
                     let _ = app.update(|app| {
                         stock_entity.update(app, |m, cx| {
                             vigorhub::stocks::apply_event(m, ev);
+                            let _ = vigorhub::store::save(m);
+                            cx.notify();
+                        });
+                    });
+                }
+            })
+            .detach();
+
+            // ---- Clash 流量：桌面组件「Clash 流量」卡片的数据源，无窗口也轮询 ----
+            // 采集与累计都在后台线程（纯 Rust，不依赖 node / python 运行时）；
+            // 快照单独写 clash_traffic.json，不进 1.6MB 的 state.json。
+            // 这里只消费「值得进日志」的事件（越阈值 / 拉取失败），不每轮发。
+            let clash_entity = model_entity.clone();
+            cx.spawn(async move |app: &mut AsyncApp| {
+                let (tx, rx) = async_channel::unbounded::<vigorhub::clash::ClashEvent>();
+                vigorhub::clash::set_sender(tx);
+                vigorhub::clash::start_polling();
+                while let Ok(ev) = rx.recv().await {
+                    let _ = app.update(|app| {
+                        clash_entity.update(app, |m, cx| {
+                            vigorhub::clash::apply_event(m, ev);
                             let _ = vigorhub::store::save(m);
                             cx.notify();
                         });

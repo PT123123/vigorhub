@@ -9,6 +9,7 @@
 pub mod adb;
 pub mod autostart;
 pub mod aw;
+pub mod clash;
 #[cfg(target_os = "windows")]
 pub mod dark_titlebar;
 pub mod datastore;
